@@ -319,13 +319,9 @@ fn user_setup_uses_private_hook_file_and_absolute_binary() {
     );
 }
 
-#[test]
-fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
-    let root = TestDir::new();
-    let project = root.as_ref().join("project");
-    let home = root.as_ref().join("home");
-    let bin = root.as_ref().join("bin");
-    fs::create_dir_all(&project).unwrap();
+fn test_cli(root: &Path) -> impl Fn() -> Command + '_ {
+    let home = root.join("home");
+    let bin = root.join("bin");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&bin).unwrap();
 
@@ -344,16 +340,81 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
         std::env::var("PATH").unwrap_or_default()
     );
 
-    let cli = || {
+    move || {
         let mut command = Command::new(&executable);
         command
             .env("HOME", &home)
             .env("CODEX_HOME", home.join(".codex"))
-            .env("OPEN_WAKE_STATE_DIR", root.as_ref().join("state"))
-            .env("OPEN_WAKE_JOB_DIR", root.as_ref().join("jobs"))
+            .env("OPEN_WAKE_STATE_DIR", root.join("state"))
+            .env("OPEN_WAKE_JOB_DIR", root.join("jobs"))
             .env("PATH", &path);
         command
+    }
+}
+
+#[test]
+fn doctor_detects_home_installations_only_once() {
+    let root = TestDir::new();
+    let home = root.as_ref().join("home");
+    let cli = test_cli(root.as_ref());
+    let check = |cwd: &Path, codex: &Path, expected: &[&str]| {
+        let output = cli()
+            .current_dir(cwd)
+            .env("CODEX_HOME", codex)
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{report}");
+        let names = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .filter(|name| name.ends_with("_hook"))
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
     };
+    let codex = home.join(".codex");
+    let setup = |scope: &str, cwd: &Path, config: &Path| {
+        let out = cli()
+            .current_dir(cwd)
+            .env("CODEX_HOME", config)
+            .args(["setup", "--scope", scope])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    setup("user", &home, &codex);
+    check(&home, &codex, &["user_hook"]);
+    let project = home.join("repo");
+    fs::create_dir(&project).unwrap();
+    setup("project", &project, &codex);
+    check(&project, &codex, &["project_hook", "user_hook"]);
+    setup("project", &home, &codex);
+    check(&home, &codex, &["project_hook"]);
+
+    // A custom Codex home separates the hooks but both scopes share a skill.
+    let custom = root.as_ref().join("custom");
+    fs::rename(&codex, root.as_ref().join("previous")).unwrap();
+    setup("user", &home, &custom);
+    check(&home, &custom, &["user_hook"]);
+    setup("project", &home, &custom);
+    check(&home, &custom, &["project_hook", "user_hook"]);
+}
+
+#[test]
+fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
+    let root = TestDir::new();
+    let project = root.as_ref().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let cli = test_cli(root.as_ref());
+    let home = root.as_ref().join("home");
+    let bin = root.as_ref().join("bin");
     let setup_output = cli()
         .args(["setup", "--scope", "project", "--project-dir"])
         .arg(&project)
