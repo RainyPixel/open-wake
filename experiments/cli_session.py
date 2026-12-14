@@ -251,7 +251,9 @@ def check_delivery(server, mode, standalone, master, env, work, root):
         (job,) = (work / case / "jobs").iterdir()
         spec = json.loads((job / "job.json").read_text())
         threads.add(spec["session_id"])
-        log = (job / "output.log").read_text().splitlines()
+        # A detached sandbox can disappear before the child writes anything.
+        output = job / "output.log"
+        log = output.read_text().splitlines() if output.exists() else []
         (entry,) = [
             item
             for item in server.requests[index]
@@ -260,13 +262,12 @@ def check_delivery(server, mode, standalone, master, env, work, root):
         ]
         evidence = str(entry["output"])
         assert "RUN_OK" in evidence and job.name in evidence
-        assert log[0] == "started", log
         result = job / "result.json"
         code = json.loads(result.read_text())["exit_code"] if result.exists() else None
         if case == "held":
-            assert code == 42 and "finished" in log
+            assert log and log[0] == "started" and code == 42 and "finished" in log
         print(
-            f"{case}: socket={log[1] if len(log) > 1 else 'unknown'}, exit={code}, finished={'finished' in log}"
+            f"{case}: started={'started' in log}, socket={log[1] if len(log) > 1 else 'unknown'}, exit={code}, finished={'finished' in log}"
         )
     (thread,) = threads
     sock = root / ".codex" / CONTROL

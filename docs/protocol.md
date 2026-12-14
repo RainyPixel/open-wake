@@ -94,8 +94,13 @@ The counter of consecutive predicate timeouts survives checkpoints.
 A version 2 `job.json` contains the canonical state directory and log path.
 The supervisor publishes a heartbeat, `output.log` and an atomic version 1
 `result.json`. The launcher acknowledges the first heartbeat or terminal
-result. A confirmed exit code or signal wins over a stale heartbeat, even
-on a late Stop. A failed supervisor, unreadable job state or heartbeat older
+result. It holds the job directory lock from before supervisor launch until
+it accepts startup or stops the unconfirmed supervisor. The supervisor
+publishes the first heartbeat before crossing this lock to start the child.
+A launch report confirms supervision only. After spawn, a failed PID update
+or heartbeat refresh cannot end the supervisor's wait for the child.
+Refreshes continue at the normal interval. A confirmed exit code or signal
+wins over a stale heartbeat, even on a late Stop. A failed supervisor, unreadable job state or heartbeat older
 than five seconds produces `failed` with `job_outcome: "unknown"`. This does
 not establish whether the child stopped. A deadline reached while the job
 is still pending gives `timed_out`. No observation starts a new job.

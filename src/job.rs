@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -272,6 +272,9 @@ pub fn discard_prepared(root: &Path, id: &str) {
 
 pub fn spawn_supervisor(binary: &Path, root: &Path, id: &str) -> Result<u32, String> {
     let directory = checked_job_dir(root, id)?;
+    // Hold the launch gate until we accept startup or stop the supervisor.
+    // The launcher must never wait for the supervisor's fsync on timeout.
+    let _gate = lock_startup(&directory)?;
     let mut command = Command::new(binary);
     command
         .arg("supervise")
@@ -291,16 +294,25 @@ pub fn spawn_supervisor(binary: &Path, root: &Path, id: &str) -> Result<u32, Str
     let mut child = command
         .spawn()
         .map_err(|error| format!("start detached job supervisor: {error}"))?;
-    let pid = child.id();
-    let deadline = Instant::now() + SUPERVISOR_START_TIMEOUT;
+    wait_for_startup(
+        &mut child,
+        &directory,
+        Instant::now() + SUPERVISOR_START_TIMEOUT,
+    )
+}
+
+fn lock_startup(directory: &Path) -> Result<File, String> {
+    crate::lock_exclusive(File::open(directory).map_err(io_error("open job directory"))?)
+}
+
+fn wait_for_startup(child: &mut Child, directory: &Path, deadline: Instant) -> Result<u32, String> {
     loop {
+        // Check for a published result *after* observing a fast supervisor exit.
+        let status = child.try_wait();
         if directory.join("heartbeat").exists() || directory.join("result.json").exists() {
-            return Ok(pid);
+            return Ok(child.id());
         }
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("observe detached job supervisor startup: {error}"))?
-        {
+        if let Some(status) = status.map_err(io_error("observe detached job supervisor startup"))? {
             return Err(format!(
                 "detached job supervisor exited with {status} before acknowledging startup"
             ));
@@ -332,6 +344,8 @@ fn supervise_inner(directory: &Path) -> Result<(), String> {
         return Err("invalid job specification".to_owned());
     }
     write_heartbeat(directory).map_err(io_error("write supervisor heartbeat"))?;
+    // A late heartbeat cannot race a timeout into launching the command.
+    drop(lock_startup(directory)?);
     let output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -355,12 +369,13 @@ fn supervise_inner(directory: &Path) -> Result<(), String> {
     spec.supervisor_pid = Some(std::process::id());
     spec.child_pid = Some(child.id());
     spec.started_at_ms = Some(started_at_ms);
-    write_json(&spec_path, &spec).map_err(io_error("update job specification"))?;
+    // After spawn, metadata failures must not abandon the child or hide its exit.
+    let _ = write_json(&spec_path, &spec);
 
     let mut last_heartbeat = std::time::Instant::now();
     loop {
         if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-            write_heartbeat(directory).map_err(io_error("refresh supervisor heartbeat"))?;
+            let _ = write_heartbeat(directory);
             last_heartbeat = std::time::Instant::now();
         }
         match child.try_wait() {
@@ -696,6 +711,71 @@ mod tests {
         let preferred = unavailable.join("open-wake/jobs");
 
         assert_eq!(choose_job_root(Some(preferred), fallback.clone()), fallback);
+    }
+
+    #[test]
+    fn published_result_wins_over_supervisor_exit() {
+        let root = TestDir::new();
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        fs::write(root.0.join("result.json"), "{}").unwrap();
+        assert_eq!(
+            wait_for_startup(
+                &mut child,
+                &root.0,
+                Instant::now() + SUPERVISOR_START_TIMEOUT
+            )
+            .unwrap(),
+            child.id()
+        );
+    }
+
+    #[test]
+    fn acknowledged_supervisor_survives_startup_deadline() {
+        let root = TestDir::new();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        write_heartbeat(&root.0).unwrap();
+        assert_eq!(
+            wait_for_startup(&mut child, &root.0, Instant::now()).unwrap(),
+            child.id()
+        );
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn unconfirmed_supervisor_is_reaped_on_timeout() {
+        let root = TestDir::new();
+        let _gate = lock_startup(&root.0).unwrap();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let error = wait_for_startup(&mut child, &root.0, Instant::now()).unwrap_err();
+        assert!(error.contains("did not acknowledge"));
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+    }
+
+    #[test]
+    fn failed_heartbeat_refresh_preserves_command_exit() {
+        let root = TestDir::new();
+        let spec = prepare(
+            &root.0,
+            &root.0,
+            "thread".to_owned(),
+            None,
+            root.0.clone(),
+            vec![
+                "sh".into(),
+                "-c".into(),
+                r#"cd "$OPEN_WAKE_JOB_ID" && rm heartbeat && mkdir heartbeat && sleep 2 && exit 7"#
+                    .into(),
+            ],
+        )
+        .unwrap();
+        supervise(&root.0.join(&spec.id)).unwrap();
+        let snapshot = snapshot(&root.0, &spec.id).unwrap();
+        assert_eq!(snapshot.state, JobState::Completed);
+        assert_eq!(snapshot.result.unwrap().exit_code, Some(7));
     }
 
     #[test]
