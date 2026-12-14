@@ -38,6 +38,9 @@ class Provider(BaseHTTPRequestHandler):
             "role": "assistant",
             "content": [{"type": "output_text", "text": f"Reply {index}"}],
         }
+        self.respond(index, item)
+
+    def respond(self, index, item):
         response = {"id": f"resp_{index}", "status": "completed", "output": [item]}
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
