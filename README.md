@@ -181,7 +181,14 @@ is an implementation detail.
 
 ## Run a local job
 
-For a small local Unix build, test, or script, use `run`:
+Use `run` for a small local Unix build, test, or script only where child
+processes can outlive the launching tool. In a [Linux workspace-write
+test](docs/app-server.md#interactive-cli), the launcher reported success
+but the detached command did not record its result. Prefer native waiting
+there, or use `arm` for work already managed by another system. If a
+supervisor goes stale, verify the job before attempting another launch.
+
+For example, on a host that supports detached work:
 
 ```console
 open-wake run \

@@ -1,10 +1,11 @@
 # Codex App Server delivery experiment
 
-**Decision pending.** Keep the synchronous [Stop hook](protocol.md) as the
-only supported delivery path. Evaluate a second App Server client that sends a
-job result to the original thread (option B). The model chooses when to wait
-and how to act on a result. Open Wake does not intercept commands, run the
-interactive client or decide which task the user should work on.
+**Keep the [Stop hook](protocol.md) for now.** Option B sends a result to
+the original thread through a second App Server client. This works from a
+host with access to the shared server. In the workspace-write test, the
+detached job reported no final result and could not access the socket. An
+acknowledged result queued during a turn can also disappear on interruption.
+These findings prevent a general replacement on the tested release.
 
 ## What the first test establishes
 
@@ -45,46 +46,104 @@ A local fixture returns fixed Responses API events. It observes requests and
 holds one open to exercise concurrent delivery. It does not execute JavaScript,
 measure token cost or show how a model would respond to a late result.
 
+## Interactive CLI
+
+The [Linux CLI probe](../experiments/cli_session.py) starts ordinary Codex
+in a disposable terminal with a local provider, a fresh home and
+`workspace-write`. It supplies the initial prompt on the command line.
+There is no custom server address, hook or simulated user typing. The
+provider issues a real `exec_command` directly or through JavaScript in
+Code Mode. Both calls run the checkout's binary without a thread override.
+
+| Check on Codex CLI 0.177.4 | Result with Code Mode off and on |
+| --- | --- |
+| Identify the session | Both job records contained the same session ID. The shared server listed that thread as loaded. |
+| Access from inside the job | Following the default control socket path with `stat -L` returned permission denied. The host could connect. |
+| Let the launching tool return immediately | The tool received a successful launch report, including the job ID. The child logged its start. By the end of the control run there was no completion marker or `result.json`. |
+| Keep the launching tool alive for two seconds | The identical one-second job logged completion and recorded exit 42. |
+| Submit synthetic output from an independent host client | The provider received a tool result. The original CLI displayed the new reply. |
+| Close the CLI and run `codex resume` | The provider saw the previous tool result. A second delivery reached the reopened CLI. |
+| [`codex queue --resume`](https://learn.chatgpt.com/docs/developer-commands) | The short test message appeared as user input. This changes the source of the information. |
+
+A separate Code Mode run with `--no-daemon` had no shared endpoint in the
+fresh home. The same difference between the two job lifetimes appeared.
+Remote servers were not tested.
+
+These are two independent checks. The host supplied synthetic output to
+test CLI routing. A job in this sandbox could not demonstrate that path
+itself. The missing result is an observation over a bounded interval. It
+does not identify the process killer or prove the command stopped. This
+also affects the current `run` before any hook tries to deliver a result.
+
+In a separate host-side control, a supervised child survived the tool return,
+saw its own thread in the shared server's loaded list and recorded exit 42.
+That check only read server state. Capabilities depend on the execution
+environment, even on the same host.
+
+## Interruptions and missing responses
+
+The [delivery probe](../experiments/delivery.py) uses a unique result marker
+in a disposable thread with Code Mode on and off.
+
+- When a second client observed `turn/started` and the sender discarded its
+  response, a fresh connection recovered one matching history item. The
+  provider received the marker once. No replay was needed.
+- When the sender disconnected immediately after writing, we saw both outcomes
+  within the one-second window across runs. Some requests appeared in history
+  and reached the provider. Others appeared in neither place. A negative
+  snapshot cannot establish that submission failed.
+- When a result arrived during a held request, the server acknowledged it
+  with the active turn ID. Interrupting that turn before releasing the
+  request left the marker absent from history and the next user request.
+
+An RPC response, a persisted item and a subsequent model request are
+different observations. Retain the job result on uncertainty. A matching
+history item is evidence against replay. An absent item does not authorize
+a retry, resuming an interrupted conversation or restarting the job.
+
+## Live model
+
+The [opt-in smoke test](../experiments/live.py) creates a disposable
+read-only thread on a running local daemon. After an initial acknowledgement,
+a separate client submits a real job ID and exit code. With `gpt-6.3-astra`
+the next turn returned the exact ID and code 42. The first prompt described
+the expected response. This verifies model receipt in an idle thread.
+The harness launched the job, so autonomous tool selection, latency and
+cost savings remain unmeasured.
+
 ## Reproduce
 
-Use a Unix checkout with Rust, Codex CLI, Python 3.11+ and `uv`. Run from the
-repository root with the default Cargo target directory.
+Run from the checkout with Rust, Codex CLI, Python 3.11+ and `uv`. The
+scripts use the default Cargo target directory and pin their Python dependency.
+The first run may download it. These tests use isolated state and a loopback
+provider. The CLI test requires Linux with pidfd support and space for a
+temporary copy of the Codex daemon.
 
 ```console
 cargo build --locked
 uv run experiments/app_server.py
+uv run experiments/delivery.py
+uv run experiments/cli_session.py
 ```
 
-The script pins its Python dependency. The first run may download it.
-Each configuration uses a temporary home, private socket, isolated job and
-condition directories and a loopback model provider. It does not use a
-personal thread or require an API key. The test intentionally submits the
-same result twice. Run it only against its disposable server.
+The following separate check **uses real account quota**. It requires a
+running local shared server, explicitly creates an ephemeral thread and
+never takes a destination thread ID from the caller.
 
-## What would justify switching
+```console
+uv run experiments/live.py --live
+```
 
-1. **Reach the original CLI thread.** Start with a normal interactive Codex
-   session. Verify how an explicitly launched job can identify the correct
-   server and thread without a wrapper. Check the shared daemon, client exit
-   and reconnect, and define the boundary for standalone and remote sessions.
-   Do not guess a server or silently resume an unrelated thread.
-2. **Respect interruption.** Check user cancellation, an interrupted turn,
-   fresh user input and a change of task while a job runs. A late result must
-   remain evidence. It must not instruct the agent to resume abandoned work.
-   Test `arm` with a temporary observer as well as supervised commands.
-3. **Resolve uncertain delivery.** Distinguish an unavailable server, rejection,
-   acceptance and observed continuation. Drop the reply after submission and
-   check what can be recovered. Avoid blind replay or automatic fallback to
-   another transport. Preserve the job result for inspection and never restart
-   the command during recovery.
-4. **Compare costs and outcomes.** Compare against the current hook and
-   [`codex queue --resume`](https://learn.chatgpt.com/docs/developer-commands)
-   in disposable sessions. Queue sends text and can exit successfully after
-   a resume warning. Verify actual continuation. Run real-model scenarios
-   with and without Code Mode, including native waiting, and record request
-   counts, tokens, latency and correct outcomes.
+## Criteria for reconsidering option B
 
-Choose one production path after these checks. If delivery requires controlling
-the user's client or makes recovery less reliable, retain the hook. Until then,
-prioritize the [shared work](../ROADMAP.md#committed-work) over a new adapter
-framework or transport-specific rewrites.
+- Demonstrate a supported job lifetime and a reachable, unambiguous original
+  endpoint in each intended environment. Preserve the user's permission
+  boundaries. Avoid a custom launcher and a permanent Open Wake daemon.
+- Show a complete job-to-model path and an external `arm` observation. Verify
+  cancellation, interruptions, a change of task, unavailable servers and
+  uncertain submissions without blind replay or redirecting user intent.
+- Compare native waiting, the hook and tool output with real workloads.
+  Measure request counts, tokens, latency and correct results. Keep model
+  control over tool selection and subsequent actions.
+
+The [shared work](../ROADMAP.md#committed-work) can proceed independently.

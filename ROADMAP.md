@@ -1,22 +1,20 @@
 # Roadmap
 
-## First experiment — Codex App Server (option B)
+## Delivery decision — keep Stop for now
 
-Test delivery of a completed job to its original Codex thread through
-`turn/start` with `toolOutput`. Open Wake delivers the outcome. The model
-chooses when to wait and what to do next. Keep the existing `Stop` hook in
-production while evaluating this path. See the [experiment](docs/app-server.md)
-for the procedure, evidence and open questions.
+The [App Server experiments](docs/app-server.md) confirmed that a second
+client can deliver a result to the original interactive Codex thread. The
+supervised job could not access that server in the Linux workspace-write test.
+An interrupted turn can also lose an acknowledged queue item. Keep the
+synchronous `Stop` hook as the single supported path. Avoid blind retries of
+App Server messages, a permanent bridge and a second production adapter.
 
-Compare against `Stop` and use `codex queue --resume` as a text delivery
-baseline. Check idle and busy threads, interruption, client restart, an
-unavailable server, ambiguous acknowledgements and retries. Verify that a
-normal CLI session works without a custom launcher. Repeat with Code Mode on
-and off.
-
-Replace `Stop` only if the new path reliably reaches the right thread,
-preserves user control and simplifies operation. Otherwise keep `Stop`. Choose
-one production path. Defer work specific to either transport until this decision.
+The next decision concerns **where a job can safely outlive its launcher**.
+Verify the execution environment before recommending detached `run`. In
+restricted environments prefer native waiting or `arm` against existing
+durable external work. Never start a second copy to recover an unknown
+outcome. Revisit option B when a supported execution context can both retain
+the job and reach its original server without changing the user's permissions.
 
 ## Committed work
 
