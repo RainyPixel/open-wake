@@ -79,15 +79,50 @@ impl SetupTarget {
         format!("open-wake setup --scope {}", self.scope.as_str())
     }
 
-    pub fn has_any_installation(&self) -> bool {
-        if self.skill_dir.exists() {
-            return true;
-        }
-        fs::read(&self.hook_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|root| managed_handlers(&root).is_ok_and(|handlers| !handlers.is_empty()))
+    fn installed_hook_command(&self) -> Option<String> {
+        let root: Value = serde_json::from_slice(&fs::read(&self.hook_path).ok()?).ok()?;
+        let handler = *managed_handlers(&root).ok()?.first()?;
+        // A missing command still identifies a broken installation.
+        Some(
+            handler
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        )
     }
+}
+
+fn same_location(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+pub fn detect_installations(project: SetupTarget, user: SetupTarget) -> Vec<SetupTarget> {
+    let project_hook = project.installed_hook_command();
+    // In HOME a single hooks.json can be addressed through either scope.
+    // The project command uses PATH, while a user hook records an absolute path.
+    if let Some(command) = &project_hook
+        && same_location(&project.hook_path, &user.hook_path)
+    {
+        return vec![if command == &project.hook_command {
+            project
+        } else {
+            user
+        }];
+    }
+
+    // CODEX_HOME can separate the hooks while the skill directory still overlaps.
+    let shared_skill = same_location(&project.skill_dir, &user.skill_dir);
+    let mut targets = Vec::new();
+    if project_hook.is_some() || (!shared_skill && project.skill_dir.exists()) {
+        targets.push(project);
+    }
+    if user.installed_hook_command().is_some()
+        || (user.skill_dir.exists() && (!shared_skill || project_hook.is_none()))
+    {
+        targets.push(user);
+    }
+    targets
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

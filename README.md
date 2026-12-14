@@ -127,6 +127,11 @@ open-wake doctor --scope project
 open-wake doctor --scope user --json
 ```
 
+Without `--scope`, doctor checks every detected installation. When the
+project and user share a hook file, as in the home directory, doctor checks
+it once using the installed command to identify its scope. Use `--scope` to
+check a specific installation even if it is missing.
+
 Doctor works offline. It checks installation, hook configuration and saved
 trust, the embedded skill, directory access, the current wait and its attached
 job. It exercises the handler in isolation. A saved trust decision can become

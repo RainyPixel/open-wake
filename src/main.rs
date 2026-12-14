@@ -1,7 +1,9 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use open_wake::doctor::{CheckStatus, DoctorReport, doctor};
 use open_wake::job::{self, JobSnapshot};
-use open_wake::setup::{ChangeKind, InstallScope, SetupReport, SetupTarget, setup, uninstall};
+use open_wake::setup::{
+    ChangeKind, InstallScope, SetupReport, SetupTarget, detect_installations, setup, uninstall,
+};
 use open_wake::{
     ArmRequest, Condition, DeliveryStatus, HookResult, StopHookInput, arm, cancel,
     cancel_if_current, current_session_id, default_state_dir, deliver_hook_notification,
@@ -660,16 +662,10 @@ fn run(cli: Cli) -> Result<bool, String> {
                 .map_err(|error| format!("resolve current executable: {error}"))?;
             let targets = match args.scope {
                 Some(scope) => vec![resolve_target(scope, args.project_dir.as_deref())?],
-                None => {
-                    let candidates = [
-                        resolve_target(ScopeArg::Project, args.project_dir.as_deref())?,
-                        resolve_target(ScopeArg::User, None)?,
-                    ];
-                    candidates
-                        .into_iter()
-                        .filter(SetupTarget::has_any_installation)
-                        .collect()
-                }
+                None => detect_installations(
+                    resolve_target(ScopeArg::Project, args.project_dir.as_deref())?,
+                    resolve_target(ScopeArg::User, None)?,
+                ),
             };
             let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
             let job_root = args.job_dir.unwrap_or_else(job::default_job_root);
