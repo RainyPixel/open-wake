@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/RainyPixel/open-wake/compare/v0.5.0...v0.5.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **doctor:** detect shared home hooks once ([dde9c95](https://github.com/RainyPixel/open-wake/commit/dde9c957b1cba2336cbeed610e4799a2e8c8a047))
+* **doctor:** detect shared home hooks once ([828af56](https://github.com/RainyPixel/open-wake/commit/828af56566aa039adb6a79d0020d413173adc9d2))
+
 ## [0.5.0](https://github.com/RainyPixel/open-wake/compare/v0.4.2...v0.5.0) (2026-12-14)
 
 
