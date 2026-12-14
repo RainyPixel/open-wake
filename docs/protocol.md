@@ -1,5 +1,8 @@
 # Protocol and invariants
 
+This describes the installed Stop hook. The [App Server experiment](app-server.md)
+runs separately and does not change this protocol.
+
 ## Wake lifecycle
 
 `arm` writes one versioned condition record keyed by `CODEX_THREAD_ID` and
@@ -57,14 +60,19 @@ The continuation is the standard Stop-hook response:
 }
 ```
 
-The `block` decision prevents the current stop and creates one new agent turn.
+The [Codex Stop contract](https://learn.chatgpt.com/docs/hooks) lets a hook
+request continuation of the current turn using `block` and a reason.
 Before that response is emitted, the result is stored as a pending notification
 without making the condition terminal. A successful stdout write and flush is
-the delivery acknowledgement that commits `succeeded`, `timed_out`, `failed`,
+the local acknowledgement that commits `succeeded`, `timed_out`, `failed`,
 or the checkpoint's return to `armed`. If the hook dies before delivery, a
 later Stop invocation returns the same pending notification without running the
 predicate again. A delivered terminal record is inactive, so a later `Stop`
 event returns `{}` rather than creating another continuation.
+
+A successful flush only confirms a local write. Codex can still stop before
+the model sees the result. Conversely, an interruption after the flush but
+before the state commit can cause the next hook to repeat the notification.
 
 ## Ownership
 
@@ -148,8 +156,8 @@ shorter than the timeout; values below five minutes produce a warning.
   to kill the predicate group instead of leaking it. A host-wide process-tree
   or cgroup kill can also terminate the guard and is outside this fallback.
 - If the Codex host kills a hook before any notification is prepared, only a
-  later Stop invocation can recover the wait; the adapter has no supported API
-  for starting a model turn after Codex has completed the original turn.
+  later Stop invocation can recover the wait. The installed hook cannot start
+  a new turn after Codex has completed the original one.
 - Supervised command stdout and stderr share a persistent, unrestricted disk
   log. `logs` returns only its absolute path so callers can use native bounded
   readers and search tools.

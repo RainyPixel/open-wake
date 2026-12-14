@@ -3,17 +3,18 @@
 [![CI](https://github.com/RainyPixel/open-wake/actions/workflows/ci.yml/badge.svg)](https://github.com/RainyPixel/open-wake/actions/workflows/ci.yml)
 [![Release](https://github.com/RainyPixel/open-wake/actions/workflows/release-please.yml/badge.svg)](https://github.com/RainyPixel/open-wake/releases)
 
-`open-wake` lets a Codex CLI turn stop while local work continues. It can run a
-small local command under a detached supervisor or observe an existing durable
-condition. Codex resumes when the work finishes, reaches its deadline, or hits
-an optional progress checkpoint.
+`open-wake` lets Codex CLI wait for local work between model requests. It can
+run a command under a detached supervisor or observe an existing durable
+condition. Codex resumes when the work finishes, reaches its deadline, or
+hits an optional progress checkpoint.
 
 It uses the Codex `Stop` hook instead of terminal input injection. The wake-up
 path is therefore the same in a plain terminal, zellij, tmux, or another
 terminal multiplexer.
 
-Codex CLI is the only implemented agent adapter today. Planned integrations
-and their acceptance criteria are tracked in [ROADMAP.md](ROADMAP.md).
+Codex CLI is the only supported agent. The [roadmap](ROADMAP.md) separates
+planned changes from the [App Server experiment](docs/app-server.md). The
+experiment is isolated from the installed hook.
 
 ## Why
 
@@ -22,7 +23,7 @@ status output. `open-wake` moves that wait into a local hook process:
 
 1. The agent starts a local job with `open-wake run`, or arms a cheap predicate
    for work owned by an external supervisor.
-2. The agent ends its turn.
+2. The agent finishes its response.
 3. Codex invokes the synchronous `Stop` hook.
 4. `open-wake` checks local state until it is terminal, reaches a checkpoint,
    or times out.
@@ -165,7 +166,7 @@ The public API deliberately separates two different intervals:
 
 - `arm --poll-every` invokes a local read-only predicate. It never creates a
   model request.
-- `run` and `arm --checkpoint-every` create a model-visible progress turn.
+- `run` and `arm --checkpoint-every` request a model-visible progress update.
   Omit it when only terminal completion or timeout matters.
 
 Checkpoints must be at least one minute and shorter than the overall timeout;
@@ -186,7 +187,6 @@ For a small local Unix build, test, or script, use `run`:
 open-wake run \
   --label "release build" \
   --timeout 1h \
-  --checkpoint-every 15m \
   -- cargo build --release
 ```
 
@@ -229,7 +229,6 @@ open-wake arm \
   --timeout 1h \
   --poll-every 10s \
   --check-timeout 5s \
-  --checkpoint-every 15m \
   -- sh -c 'test -f target/release/my-app'
 ```
 
@@ -296,12 +295,11 @@ process group also kills the active predicate group if the hook process alone
 terminates abruptly and the guard remains alive. Host-wide process-tree or
 cgroup termination is outside this fallback's control.
 
-Codex owns the synchronous Stop-hook process and the only supported way to
-start another model turn. If Codex terminates that process while it is still
-checking, `open-wake` can retain diagnostics, reap the predicate, and recover
-on a later Stop invocation, but it cannot manufacture a continuation after the
-host has already completed the turn. This host lifecycle boundary is distinct
-from recoverable pre-delivery interruption after a result has been prepared.
+Open Wake currently relies on the synchronous Stop hook to request a
+continuation. If Codex terminates the hook during a check, `open-wake` can
+retain diagnostics, reap the predicate, and recover on a later Stop invocation.
+The hook cannot restart a completed turn. A successful response write confirms
+local delivery only. See the [failure boundaries](docs/protocol.md#wake-lifecycle).
 
 Condition and job directories are private (`0700`) and their records/logs are
 `0600`. The on-disk job log is complete and currently has no automatic size
