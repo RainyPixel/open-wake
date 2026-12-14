@@ -65,68 +65,10 @@ jobs:
     if: needs.release-please.outputs.release_created == 'true'
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.release-please.outputs.release_sha }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: Validate release version
-        env:
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
-        shell: bash
-        run: |
-          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
-          test "v$version" = "$RELEASE_TAG"
-      - name: Test
-        run: cargo test --locked
-      - name: Build release binary
-        run: cargo build --release --locked --target "${{ matrix.target }}"
-      - name: Package
-        shell: bash
-        run: |
-          asset="open-wake-${{ matrix.target }}.tar.gz"
-          mkdir staging
-          cp "target/${{ matrix.target }}/release/open-wake" staging/open-wake
-          cp README.md LICENSE staging/
-          chmod 0755 staging/open-wake
-          tar -C staging -czf "$asset" open-wake README.md LICENSE
-          shasum -a 256 "$asset" >"$asset.sha256"
-      - name: Smoke test packaged binary on its native runner
-        env:
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/package"
-          tar -xzf "open-wake-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/package"
-          export HOME="$RUNNER_TEMP/package"
-          export CODEX_HOME="$HOME/.codex"
-          test "$("$HOME/open-wake" --version)" = "open-wake ${RELEASE_TAG#v}"
-          "$HOME/open-wake" setup --scope user
-          test -f "$CODEX_HOME/hooks.json"
-          "$HOME/open-wake" uninstall --scope user
-          test ! -f "$CODEX_HOME/hooks.json"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: open-wake-${{ matrix.target }}
-          path: |
-            open-wake-${{ matrix.target }}.tar.gz
-            open-wake-${{ matrix.target }}.tar.gz.sha256
-          if-no-files-found: error
+    uses: ./.github/workflows/package.yml
+    with:
+      release_sha: ${{ needs.release-please.outputs.release_sha }}
+      release_tag: ${{ needs.release-please.outputs.tag_name }}
 
   publish:
     needs:

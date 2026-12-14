@@ -39,25 +39,25 @@ copy on an unknown result.
   with preview and exclusion of active waits and uncertain results.
 - Keep doctor offline and focused on the installation and current wait.
   Preserve local skill edits. Use one installer for new installs and upgrades.
-- Add CI coverage for Codex with a local provider, release archive smoke
-  tests on four native runners and signed provenance verification. The
-  release workflow still needs a real run.
+- Exercise [automatic Stop with the candidate](docs/app-server.md#automatic-stop-with-the-candidate)
+  on Codex 0.177.4 in CI with both Code Mode settings and a local provider.
+  Verify job exit, external delivery, cancellation and interruption recovery.
+  Separately test Linux sandbox registration failures and [longer local
+  tool selection](docs/app-server.md#longer-local-check).
+- Share the four native archive builds between CI and release. Run the
+  installer, replacement, Stop and uninstall tests with simulated GitHub
+  responses. Reserve attestation and publication for the release workflow.
 
 ### Before release
 
-1. Exercise the candidate as an explicitly reviewed hook in a disposable
-   profile. Test external work with compatible permissions, the sandbox
-   rejection path, cancellation and interrupted delivery. Confirm the
-   job and hook use the [same state](docs/app-server.md#wait-visibility).
-2. Repeat the [live tests](docs/app-server.md#reproduce) on the last verified
-   and latest Codex releases. Include unprompted tool selection on realistic
-   jobs, a longer workload and provider request counts where observable.
-   Check for duplicate launches and model polling. Keep diagnostic commands
-   available. Record usage, latency, success and failures separately.
-3. Run CI and the native package matrix. Verify a signed release, upgrades
-   and uninstall on Linux and macOS, x86-64 and ARM64. Follow the
-   [release procedure](docs/releasing.md). Unsigned v0.4.2 archives cannot
-   exercise the positive installer path.
+1. Run a realistic external job with the candidate in a separately reviewed
+   live profile. Check skill discovery, tool choice, duplicate launches,
+   polling and delivery. Keep account usage separate from local provider
+   request counts. Repeat on the latest Codex if it differs from 0.177.4.
+2. Confirm CI on the release commit. Follow the [release procedure](docs/releasing.md)
+   to verify genuine signed downloads, upgrades and uninstall on Linux and
+   macOS, x86-64 and ARM64. Unsigned v0.4.2 cannot exercise provenance
+   verification on a successful installation.
 
 See the [README](README.md) for current commands and the
 [protocol](docs/protocol.md) for ownership and failure handling.

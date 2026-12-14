@@ -44,15 +44,7 @@ jobs:
       - run: cargo check --locked
 
   test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
-      - run: sh tests/installer.sh
+    uses: ./.github/workflows/package.yml
 
   codex:
     runs-on: ubuntu-24.04
@@ -72,6 +64,7 @@ jobs:
           codex --version
           "$RUNNER_TEMP/fixture/bin/python" experiments/app_server.py
           "$RUNNER_TEMP/fixture/bin/python" experiments/delivery.py
+          "$RUNNER_TEMP/fixture/bin/python" experiments/candidate.py
 
   lint:
     runs-on: ubuntu-latest

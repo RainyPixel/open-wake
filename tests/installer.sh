@@ -9,6 +9,7 @@ export HOME="$root" PATH="$root/tools:$PATH"
 export OPEN_WAKE_INSTALL_DIR="$root/bin with spaces" OPEN_WAKE_VERSION=latest
 mkdir "$root/tools"
 binary="$OPEN_WAKE_INSTALL_DIR/open-wake"
+export TAG=v1.2.3 CODEX_HOME="$HOME/.codex"
 
 cat >"$root/tools/gh" <<'MOCK'
 #!/bin/sh
@@ -20,18 +21,23 @@ case "$1 $2" in
         [ "$*" = "release view --repo $repository --json tagName --jq .tagName" ]
         [ "$CASE" != offline ] || exit 1
         [ "$CASE" != pinned ] || exit 1
-        echo v1.2.3
+        echo "$TAG"
         ;;
-    "api repos/$repository/commits/v1.2.3")
+    "api repos/$repository/commits/$TAG")
         echo "$commit"
         ;;
     "release download")
-        [ "$3" = v1.2.3 ]
+        [ "$3" = "$TAG" ]
         [ "$5" = "$repository" ]
         dir="$7"
         asset="$9"
         [ "$asset" = "open-wake-$TARGET.tar.gz" ]
         [ "${11}" = SHA256SUMS ]
+        if [ "$CASE" = package ]; then
+            cp "$asset" "$dir/$asset"
+            cp "$asset.sha256" "$dir/SHA256SUMS"
+            exit 0
+        fi
         cd "$dir"
         cp "$HOME/fixture" open-wake
         tar -czf "$asset" open-wake
@@ -63,6 +69,32 @@ case "$1 $2" in
     *) exit 1 ;;
 esac
 MOCK
+chmod +x "$root/tools/gh"
+
+# Use the native runner and real archive. Only GitHub calls are simulated.
+if [ "$#" -gt 0 ]; then
+    export CASE=package TARGET="$1" TAG="v$2"
+    export OPEN_WAKE_STATE_DIR="$HOME/state" CODEX_THREAD_ID=package-smoke
+    export PATH="$OPEN_WAKE_INSTALL_DIR:$PATH"
+    sh "$installer" --scope user
+    test "$(open-wake --version)" = "open-wake $2"
+    test -f "$CODEX_HOME/hooks.json"
+    cp "$CODEX_HOME/hooks.json" "$root/first-install"
+    printf 'old binary\n' >"$binary"
+    sh "$installer" --scope user --version "$TAG"
+    cmp "$CODEX_HOME/hooks.json" "$root/first-install"
+    test "$(open-wake --version)" = "open-wake $2"
+    open-wake arm --timeout 10s -- echo package-ready
+    stop='{"hook_event_name":"Stop","session_id":"package-smoke","turn_id":"test"}'
+    echo "$stop" | open-wake hook >"$root/reply"
+    jq -e '.decision == "block" and (.reason | contains("package-ready"))' "$root/reply"
+    echo "$stop" | open-wake hook >"$root/reply"
+    jq -e '. == {}' "$root/reply"
+    open-wake uninstall --scope user
+    test ! -f "$CODEX_HOME/hooks.json"
+    exit 0
+fi
+
 cat >"$root/tools/uname" <<'MOCK'
 #!/bin/sh
 case "$1" in
@@ -71,7 +103,7 @@ case "$1" in
     *) exit 1 ;;
 esac
 MOCK
-chmod +x "$root/tools/gh" "$root/tools/uname"
+chmod +x "$root/tools/uname"
 
 cat >"$root/fixture" <<'BINARY'
 #!/bin/sh

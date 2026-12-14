@@ -1,0 +1,78 @@
+name: Native packages
+
+on:
+  workflow_call:
+    inputs:
+      release_sha:
+        type: string
+      release_tag:
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Read and validate package version
+        id: version
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            test "v$version" = "$RELEASE_TAG"
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Test
+        run: cargo test --locked
+      - name: Test installer
+        run: sh tests/installer.sh
+      - name: Build release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Package
+        shell: bash
+        run: |
+          asset="open-wake-${{ matrix.target }}.tar.gz"
+          mkdir staging
+          cp "target/${{ matrix.target }}/release/open-wake" staging/open-wake
+          cp README.md LICENSE staging/
+          chmod 0755 staging/open-wake
+          tar -C staging -czf "$asset" open-wake README.md LICENSE
+          shasum -a 256 "$asset" >"$asset.sha256"
+      - name: Test native install, replacement and Stop with simulated GitHub calls
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          shasum -a 256 -c "open-wake-$TARGET.tar.gz.sha256"
+          sh tests/installer.sh "$TARGET" "$VERSION"
+      - uses: actions/upload-artifact@v7
+        if: inputs.release_tag != '' && inputs.release_sha != ''
+        with:
+          name: open-wake-${{ matrix.target }}
+          path: |
+            open-wake-${{ matrix.target }}.tar.gz
+            open-wake-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
