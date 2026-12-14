@@ -7,15 +7,21 @@
 import json
 import sys
 import tempfile
-import threading
 import time
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
 sys.dont_write_bytecode = True
 
-from app_server import Client, Provider, app_server, deliver, outputs, unix_connect
+from app_server import (
+    Client,
+    Provider,
+    app_server,
+    deliver,
+    local_provider,
+    outputs,
+    unix_connect,
+)
 
 
 class Fixture(Provider):
@@ -146,14 +152,7 @@ if __name__ == "__main__":
         print("code mode", mode)
         with (
             tempfile.TemporaryDirectory(dir="/var/tmp") as tmp,
-            ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server,
+            local_provider(Fixture) as server,
+            app_server(Path(tmp), server.server_port, mode) as (sock, _),
         ):
-            server.requests = []
-            server.waiting = threading.Event()
-            server.release = threading.Event()
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            try:
-                with app_server(Path(tmp), server.server_port, mode) as (sock, _):
-                    exercise(sock, server, mode)
-            finally:
-                server.shutdown()
+            exercise(sock, server, mode)

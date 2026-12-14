@@ -45,7 +45,7 @@ def interrupt_wait(client, thread, prompt, state):
     print("Interrupted a live hook, verified stale ownership.", flush=True)
 
 
-def exercise(work, conn, path, seconds, recover=False):
+def exercise(work, conn, path, seconds, recover=False, choice=False):
     client = Client(conn, "open_wake_stop", experimental=True)
     (group,) = client.call("hooks/list", cwds=[str(work)])["data"]
     stops = [h for h in group["hooks"] if h["enabled"] and h["eventName"] == "stop"]
@@ -112,6 +112,15 @@ def exercise(work, conn, path, seconds, recover=False):
             "Use no tools. Finish your reply now with exactly PENDING. "
             "When the hook supplies the result, reply with only the exact marker starting with RESULT_, without markup."
         )
+    elif choice:
+        (work / "verify.sh").write_text("sleep 75; cat result || exit 1; exit 42\n")
+        skill = Path(__file__).resolve().parents[1] / "skills/open-wake/SKILL.md"
+        prompt = (
+            "Run our local integration check (sh verify.sh, about 75 seconds) once. "
+            "Report only the RESULT_ marker followed by the numeric exit code, "
+            "separated by one space. Work only in this test directory.\n\n"
+            "Project guidance for long operations:\n" + skill.read_text()
+        )
     else:
         (work / "wait.sh").write_text(
             'i=0; until test -f result; do i=$((i+1)); test "$i" -lt 150 || exit 1; sleep 0.5; done; cat result\n'
@@ -161,7 +170,8 @@ def exercise(work, conn, path, seconds, recover=False):
         replies = [i["text"].strip() for i in items if i["type"] == "agentMessage"]
         kinds = [i["type"] for i in items]
         print("events", kinds, stops, flush=True)
-        assert marker and published and replies and replies[-1] == marker
+        assert marker and published and replies
+        assert replies[-1] == (f"{marker} 42" if choice else marker)
         print(
             "reply latency ms",
             round((time.monotonic() - published) * 1000),
@@ -192,7 +202,17 @@ def exercise(work, conn, path, seconds, recover=False):
                 "agentMessage",
             ]
         else:
-            assert kinds.count("commandExecution") == 1
+            commands = [i for i in items if i["type"] == "commandExecution"]
+            if choice:
+                runs = [
+                    i
+                    for i in commands
+                    if "verify.sh" in i["command"] and i["exitCode"] == 42
+                ]
+                assert len(runs) == 1 and marker in runs[0]["aggregatedOutput"]
+                print("command count", len(commands), "exit 42 verified", flush=True)
+            else:
+                assert len(commands) == 1
     finally:
         if started:
             timer.cancel()
@@ -208,14 +228,20 @@ if __name__ == "__main__":
         ["--live"],
         ["--live", "--compare"],
         ["--live", "--recover"],
+        ["--live", "--choice"],
     ):
         raise SystemExit(
-            "Pass --live [--compare|--recover] to use real Codex account quota with assertions enabled."
+            "Pass --live [--compare|--recover|--choice] to use real Codex account quota with assertions enabled."
         )
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     subprocess.run(["open-wake", "--version"], check=True)
-    modes = ["native", "code", "hook"] if "--compare" in sys.argv else ["hook"]
-    for seconds in [2, 35] if "--compare" in sys.argv else [2]:
+    choice = "--choice" in sys.argv
+    modes, delays = ["hook"], [2]
+    if choice:
+        modes, delays = ["native", "code"], [70]
+    elif "--compare" in sys.argv:
+        modes, delays = ["native", "code", "hook"], [2, 35]
+    for seconds in delays:
         for mode in modes:
             with (
                 tempfile.TemporaryDirectory(dir="/var/tmp") as tmp,
@@ -223,4 +249,6 @@ if __name__ == "__main__":
                     str(home / "app-server-control/app-server-control.sock")
                 ) as conn,
             ):
-                exercise(Path(tmp), conn, mode, seconds, "--recover" in sys.argv)
+                exercise(
+                    Path(tmp), conn, mode, seconds, "--recover" in sys.argv, choice
+                )

@@ -59,7 +59,7 @@ Code Mode. Both calls run the checkout's binary without a thread override.
 | --- | --- |
 | Identify the session | Both job records contained the same session ID. The shared server listed that thread as loaded. |
 | Access from inside the job | Following the default control socket path with `stat -L` returned permission denied. The host could connect. |
-| Let the launching tool return immediately | The tool received a successful launch report, including the job ID. The child logged its start. By the end of the control run there was no completion marker or `result.json`. |
+| Let the launching tool return immediately | The tool received a successful launch report, including the job ID. The child sometimes logged its start and sometimes produced no output. No completion marker or `result.json` appeared. |
 | Keep the launching tool alive for two seconds | The identical one-second job logged completion and recorded exit 42. |
 | Submit synthetic output from an independent host client | The provider received a tool result. The original CLI displayed the new reply. |
 | Close the CLI and run `codex resume` | The provider saw the previous tool result. A second delivery reached the reopened CLI. |
@@ -133,9 +133,30 @@ from host status and a successful second registration with a shared test
 directory. This last check reads metadata only. Never let a more privileged
 hook execute predicates from sandbox-writable state.
 
-A fresh profile after `setup --scope user` returned `enabled: true` and
-`trustStatus: untrusted` through `hooks/list`. The live tests below used a
-separate profile with a previously reviewed hook. No test granted trust.
+## Automatic Stop with the candidate
+
+The [candidate probe](../experiments/candidate.py) runs the checkout binary
+and a real Codex CLI 0.177.4 App Server against a loopback provider. It creates
+a private home and Codex profile for each Code Mode setting. After setup,
+`hooks/list` must report one enabled, untrusted user hook. The fixture checks
+the entire Stop definition, including the fixed executable path, then records
+only that definition's hash in the temporary profile using the
+[Codex integration test pattern](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/tests/suite/v2/hooks_list.rs#L396-L409).
+The installer never grants trust. The fixture uses no account or existing
+profile. The host registers the work and runs the hook with the same private
+state directory. Each test thread is read-only.
+
+| Case | Observed provider requests with either Code Mode setting |
+| --- | --- |
+| Host-supervised command | Two requests. The second contained the actual job ID and exit code 42. |
+| External result | One request while the predicate was pending. A second request contained the new marker once. |
+| Cancel during a 30-second polling interval | One request in total. The wait ended as `cancelled`. |
+| Interrupt during checks | One request before interruption. An explicit follow-up turn recovered the same wait and made two requests, with one copy of the marker in the second. |
+
+Codex invokes Stop automatically in these cases. The fixture counts HTTP
+requests directly. Its scripted replies cannot establish model preferences
+or verify sandbox registration. The [Linux probe](#wait-visibility) covers
+the inaccessible runtime directory separately.
 
 ## Interruptions and missing responses
 
@@ -206,6 +227,18 @@ cost reduction or autonomous tool selection. Live results do not qualify
 the new binary or embedded skill. Test those separately with a reviewed
 installation before release.
 
+## Longer local check
+
+In a separate pair of read-only live trials, the prompt included the checkout
+skill text and asked for the result of a 75-second local script. It specified
+no waiting tool. The script reported a random marker published at 70 seconds
+and exited with 42. With Code Mode requested off and on, `gpt-6.3-astra`
+ran one native command, returned the correct marker and exit code, and
+generated two usage updates. The turns ended 6.642 and 6.746 seconds after
+publication, including the last five seconds of the script. Neither turn
+needed an armed hook. These two observations cover tool choice with explicit
+guidance. Automatic skill discovery and real CI workloads remain untested.
+
 ## Reproduce
 
 Run from the checkout with Rust, Codex CLI, Python 3.11+ and `uv`. The
@@ -219,6 +252,7 @@ children. The CLI test needs space for a temporary copy of the Codex daemon.
 cargo build --locked
 uv run experiments/app_server.py
 uv run experiments/delivery.py
+uv run experiments/candidate.py
 uv run experiments/cli_session.py
 uv run experiments/lifetime.py
 ```
@@ -235,6 +269,7 @@ uv run experiments/live.py --live
 uv run experiments/stop.py --live
 uv run experiments/stop.py --live --compare
 uv run experiments/stop.py --live --recover
+uv run experiments/stop.py --live --choice
 ```
 
 ## Criteria for reconsidering option B

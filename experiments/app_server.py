@@ -92,7 +92,7 @@ class Client:
 
 
 @contextmanager
-def app_server(root, port, mode):
+def app_server(root, port, mode, *, prepare=None):
     home = root / ".codex"
     home.mkdir(exist_ok=True)
     sock = root / f"probe-{time.monotonic_ns()}.sock"
@@ -107,6 +107,8 @@ base_url = "http://127.0.0.1:{port}/v1"
 wire_api = "responses"
 """)
     env = {"HOME": str(root), "CODEX_HOME": str(home), "PATH": os.environ["PATH"]}
+    if prepare:
+        prepare(env)
     proc = subprocess.Popen(
         ["codex", "app-server", "--listen", f"unix://{sock}"],
         cwd=root,
@@ -271,6 +273,19 @@ def exercise(root, server, mode):
         print("Restart required resume. History and subsequent delivery verified.")
 
 
+@contextmanager
+def local_provider(handler=Provider):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.requests = []
+        server.waiting = threading.Event()
+        server.release = threading.Event()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
@@ -279,13 +294,6 @@ if __name__ == "__main__":
         print("code mode", mode)
         with (
             tempfile.TemporaryDirectory(dir="/var/tmp") as tmp,
-            ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server,
+            local_provider() as server,
         ):
-            server.requests = []
-            server.waiting = threading.Event()
-            server.release = threading.Event()
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            try:
-                exercise(Path(tmp), server, mode)
-            finally:
-                server.shutdown()
+            exercise(Path(tmp), server, mode)
