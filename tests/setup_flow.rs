@@ -520,3 +520,86 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
         assert_eq!(fs::read_to_string(&user_skill).unwrap(), "edited");
     }
 }
+
+#[test]
+fn setup_and_uninstall_keep_neighboring_stop_settings_with_their_handlers() {
+    let home = TestDir::new();
+    let codex = home.as_ref().join(".codex");
+    let target = SetupTarget::user(home.as_ref(), &codex, Path::new("/bin/open-wake"));
+    setup(&target, false).unwrap();
+    let config = codex.join("config.toml");
+    let key = |group, handler| format!("{}:stop:{group}:{handler}", target.hook_path.display());
+    let read = || {
+        fs::read_to_string(&config)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap()
+    };
+    let mut root: Value = serde_json::from_slice(&fs::read(&target.hook_path).unwrap()).unwrap();
+    let groups = root["hooks"]["Stop"].as_array_mut().unwrap();
+    let managed = groups[0]["hooks"][0].clone();
+    let first = json!({"type": "command", "command": "echo first"});
+    let second = json!({"type": "command", "command": "echo second"});
+    groups.push(json!({"hooks": [first, managed, second]}));
+    groups.push(json!({"hooks": [{"type":"command","command":"echo last"}]}));
+    fs::write(&target.hook_path, serde_json::to_vec(&root).unwrap()).unwrap();
+    let mut doc = read();
+    let state = &mut doc["hooks"]["state"];
+    state[&key(0, 0)]["trusted_hash"] = value("sha256:ours");
+    state[&key(1, 0)]["enabled"] = value(false);
+    state[&key(1, 0)]["trusted_hash"] = value("sha256:first");
+    state[&key(1, 1)]["enabled"] = value(true);
+    state[&key(1, 2)]["trusted_hash"] = value("sha256:second");
+    fs::write(&config, doc.to_string()).unwrap();
+
+    setup(&target, false).unwrap();
+    setup(&target, false).unwrap();
+    let root: Value = serde_json::from_slice(&fs::read(&target.hook_path).unwrap()).unwrap();
+    assert_eq!(root["hooks"]["Stop"][1]["hooks"], json!([first, second]));
+    let doc = read();
+    let state = &doc["hooks"]["state"];
+    assert_eq!(
+        state[&key(0, 0)]["trusted_hash"].as_str(),
+        Some("sha256:ours")
+    );
+    assert_eq!(state[&key(1, 0)]["enabled"].as_bool(), Some(false));
+    assert_eq!(
+        state[&key(1, 1)]["trusted_hash"].as_str(),
+        Some("sha256:second")
+    );
+    assert!(state.get(key(1, 2)).is_none());
+
+    uninstall(&target, true).unwrap();
+    assert_eq!(read().to_string(), doc.to_string());
+    uninstall(&target, false).unwrap();
+    let root: Value = serde_json::from_slice(&fs::read(&target.hook_path).unwrap()).unwrap();
+    assert_eq!(root["hooks"]["Stop"][0]["hooks"], json!([first, second]));
+    let doc = read();
+    let state = &doc["hooks"]["state"];
+    assert_eq!(state[&key(0, 0)]["enabled"].as_bool(), Some(false));
+    assert_eq!(
+        state[&key(0, 0)]["trusted_hash"].as_str(),
+        Some("sha256:first")
+    );
+    assert_eq!(
+        state[&key(0, 1)]["trusted_hash"].as_str(),
+        Some("sha256:second")
+    );
+    assert!(state.get(key(1, 0)).is_none());
+    assert!(state.get(key(1, 1)).is_none());
+}
+
+#[test]
+fn invalid_config_leaves_existing_hook_positions_untouched() {
+    let home = TestDir::new();
+    let codex = home.as_ref().join(".codex");
+    let target = SetupTarget::user(home.as_ref(), &codex, Path::new("/bin/open-wake"));
+    setup(&target, false).unwrap();
+    let original = fs::read(&target.hook_path).unwrap();
+    fs::write(codex.join("config.toml"), "[invalid").unwrap();
+    assert!(uninstall(&target, false).is_err());
+    assert_eq!(fs::read(&target.hook_path).unwrap(), original);
+    let replacement = SetupTarget::user(home.as_ref(), &codex, Path::new("/new/open-wake"));
+    assert!(setup(&replacement, false).is_err());
+    assert_eq!(fs::read(&target.hook_path).unwrap(), original);
+}

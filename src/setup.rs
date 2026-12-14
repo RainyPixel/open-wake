@@ -126,12 +126,9 @@ pub fn managed_hook_config(command: &str) -> Value {
 pub fn setup(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, String> {
     let mut changes = Vec::new();
     let (mut root, existed) = read_hook_root(&target.hook_path)?;
-    let old_state_keys = managed_hook_state_keys(&root, &target.hook_path)?;
+    let old = stop_keys(&root, &target.hook_path)?;
     merge_managed_hook(&mut root, &target.hook_command)?;
-    let new_state_keys = managed_hook_state_keys(&root, &target.hook_path)?;
-    let new_state_key = new_state_keys
-        .first()
-        .ok_or_else(|| "managed Stop hook has no Codex state key".to_owned())?;
+    let config = prepare_hook_state(target, old, &root)?;
     let hook_bytes = pretty_json(&root)?;
     changes.push(install_file(
         &target.hook_path,
@@ -140,13 +137,8 @@ pub fn setup(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, String>
         dry_run,
         existed,
     )?);
-    if let Some(config_path) = &target.codex_config_path {
-        changes.push(enable_hook_state(
-            config_path,
-            &old_state_keys,
-            new_state_key,
-            dry_run,
-        )?);
+    if let Some(config) = config {
+        changes.push(config.install(dry_run)?);
     }
     changes.extend(manage_skill(target, SkillAction::Install, dry_run)?);
     Ok(SetupReport {
@@ -161,9 +153,10 @@ pub fn uninstall(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, Str
 
     if target.hook_path.exists() {
         let (mut root, _) = read_hook_root(&target.hook_path)?;
-        let state_keys = managed_hook_state_keys(&root, &target.hook_path)?;
-        let removed = remove_managed_hooks(&mut root)?;
-        if removed {
+        let old = stop_keys(&root, &target.hook_path)?;
+        if !old.managed.is_empty() {
+            edit_managed_hooks(&mut root, None)?;
+            let config = prepare_hook_state(target, old, &root)?;
             if is_empty_managed_hook_file(&root) {
                 if !dry_run {
                     fs::remove_file(&target.hook_path).map_err(|error| {
@@ -184,14 +177,14 @@ pub fn uninstall(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, Str
                     true,
                 )?);
             }
+            if let Some(config) = config {
+                changes.push(config.install(dry_run)?);
+            }
         } else {
             changes.push(FileChange {
                 path: target.hook_path.clone(),
                 action: ChangeKind::Missing,
             });
-        }
-        if removed && let Some(config_path) = &target.codex_config_path {
-            changes.push(remove_hook_state(config_path, &state_keys, dry_run)?);
         }
     } else {
         changes.push(FileChange {
@@ -284,7 +277,7 @@ fn read_managed_hook_state(target: &SetupTarget) -> Result<Option<(String, Table
         .as_ref()
         .ok_or_else(|| "Codex user config path is unavailable".to_owned())?;
     let (root, _) = read_hook_root(&target.hook_path)?;
-    let state_keys = managed_hook_state_keys(&root, &target.hook_path)?;
+    let state_keys = stop_keys(&root, &target.hook_path)?.managed;
     if state_keys.len() != 1 {
         return Err(format!(
             "expected one managed Stop hook state key, found {}",
@@ -322,13 +315,15 @@ pub fn inspect_skill(target: &SetupTarget) -> Result<(), String> {
 }
 
 fn managed_hook_group(command: &str) -> Value {
+    json!({ "hooks": [managed_handler(command)] })
+}
+
+fn managed_handler(command: &str) -> Value {
     json!({
-        "hooks": [{
-            "type": "command",
-            "command": command,
-            "timeout": HOOK_TIMEOUT_SECONDS,
-            "statusMessage": MANAGED_STATUS_MESSAGE
-        }]
+        "type": "command",
+        "command": command,
+        "timeout": HOOK_TIMEOUT_SECONDS,
+        "statusMessage": MANAGED_STATUS_MESSAGE
     })
 }
 
@@ -357,7 +352,9 @@ fn read_hook_root(path: &Path) -> Result<(Value, bool), String> {
 }
 
 fn merge_managed_hook(root: &mut Value, command: &str) -> Result<(), String> {
-    remove_managed_hooks(root)?;
+    if edit_managed_hooks(root, Some(command))? {
+        return Ok(());
+    }
     let object = root
         .as_object_mut()
         .ok_or_else(|| "hooks.json root must be an object".to_owned())?;
@@ -378,7 +375,7 @@ fn merge_managed_hook(root: &mut Value, command: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_managed_hooks(root: &mut Value) -> Result<bool, String> {
+fn edit_managed_hooks(root: &mut Value, command: Option<&str>) -> Result<bool, String> {
     let Some(object) = root.as_object_mut() else {
         return Err("hooks.json root must be an object".to_owned());
     };
@@ -394,7 +391,7 @@ fn remove_managed_hooks(root: &mut Value) -> Result<bool, String> {
     let stop = stop_value
         .as_array_mut()
         .ok_or_else(|| "hooks.json `hooks.Stop` must be an array".to_owned())?;
-    let mut removed = false;
+    let mut retained = false;
     stop.retain_mut(|group| {
         let Some(group_object) = group.as_object_mut() else {
             return true;
@@ -403,15 +400,25 @@ fn remove_managed_hooks(root: &mut Value) -> Result<bool, String> {
             return true;
         };
         let before = group_hooks.len();
-        group_hooks.retain(|handler| !is_managed_handler(handler));
-        let group_changed = before != group_hooks.len();
-        removed |= group_changed;
-        !(group_changed && group_hooks.is_empty())
+        group_hooks.retain_mut(|handler| {
+            if !is_managed_handler(handler) {
+                return true;
+            }
+            if let Some(command) = command
+                && !retained
+            {
+                *handler = managed_handler(command);
+                retained = true;
+                return true;
+            }
+            false
+        });
+        before == 0 || !group_hooks.is_empty()
     });
     if stop.is_empty() {
         hooks.remove("Stop");
     }
-    Ok(removed)
+    Ok(retained)
 }
 
 fn managed_handlers(root: &Value) -> Result<Vec<&Map<String, Value>>, String> {
@@ -450,23 +457,29 @@ fn managed_handlers(root: &Value) -> Result<Vec<&Map<String, Value>>, String> {
     Ok(handlers)
 }
 
-fn managed_hook_state_keys(root: &Value, hook_path: &Path) -> Result<Vec<String>, String> {
+#[derive(Default)]
+struct StopKeys {
+    managed: Vec<String>,
+    other: Vec<String>,
+}
+
+fn stop_keys(root: &Value, hook_path: &Path) -> Result<StopKeys, String> {
     let Some(object) = root.as_object() else {
         return Err("hooks.json root must be an object".to_owned());
     };
     let Some(hooks) = object.get("hooks") else {
-        return Ok(Vec::new());
+        return Ok(StopKeys::default());
     };
     let hooks = hooks
         .as_object()
         .ok_or_else(|| "hooks.json `hooks` must be an object".to_owned())?;
     let Some(stop) = hooks.get("Stop") else {
-        return Ok(Vec::new());
+        return Ok(StopKeys::default());
     };
     let stop = stop
         .as_array()
         .ok_or_else(|| "hooks.json `hooks.Stop` must be an array".to_owned())?;
-    let mut keys = Vec::new();
+    let mut keys = StopKeys::default();
     for (group_index, group) in stop.iter().enumerate() {
         let Some(group_hooks) = group
             .as_object()
@@ -476,75 +489,88 @@ fn managed_hook_state_keys(root: &Value, hook_path: &Path) -> Result<Vec<String>
             continue;
         };
         for (handler_index, handler) in group_hooks.iter().enumerate() {
+            let key = format!("{}:stop:{group_index}:{handler_index}", hook_path.display());
             if is_managed_handler(handler) {
-                keys.push(format!(
-                    "{}:stop:{group_index}:{handler_index}",
-                    hook_path.display()
-                ));
+                keys.managed.push(key);
+            } else {
+                keys.other.push(key);
             }
         }
     }
     Ok(keys)
 }
 
-fn enable_hook_state(
-    path: &Path,
-    old_keys: &[String],
-    new_key: &str,
-    dry_run: bool,
-) -> Result<FileChange, String> {
-    let (mut document, existed) = read_codex_config(path)?;
-    let root = document.as_table_mut();
-    let features = ensure_table(root, "features", path)?;
-    features["hooks"] = value(true);
-    let hooks = ensure_table(root, "hooks", path)?;
-    let state = ensure_table(hooks, "state", path)?;
-    for old_key in old_keys {
-        if old_key != new_key {
-            state.remove(old_key);
-        }
-    }
-    let hook = ensure_table(state, new_key, path)?;
-    hook["enabled"] = value(true);
-    install_file(
-        path,
-        document.to_string().as_bytes(),
-        0o600,
-        dry_run,
-        existed,
-    )
+struct ConfigUpdate<'a> {
+    path: &'a Path,
+    document: DocumentMut,
+    existed: bool,
 }
 
-fn remove_hook_state(
-    path: &Path,
-    state_keys: &[String],
-    dry_run: bool,
-) -> Result<FileChange, String> {
-    let (mut document, existed) = read_codex_config(path)?;
-    if !existed {
-        return Ok(FileChange {
-            path: path.to_owned(),
-            action: ChangeKind::Missing,
-        });
+impl ConfigUpdate<'_> {
+    fn install(self, dry_run: bool) -> Result<FileChange, String> {
+        if !self.existed && self.document.is_empty() {
+            return Ok(FileChange {
+                path: self.path.to_owned(),
+                action: ChangeKind::Missing,
+            });
+        }
+        install_file(
+            self.path,
+            self.document.to_string().as_bytes(),
+            0o600,
+            dry_run,
+            self.existed,
+        )
     }
-    let mut removed = false;
-    if let Some(state) = document
-        .get_mut("hooks")
-        .and_then(Item::as_table_mut)
-        .and_then(|hooks| hooks.get_mut("state"))
-        .and_then(Item::as_table_mut)
-    {
-        for key in state_keys {
-            removed |= state.remove(key).is_some();
+}
+
+// Codex associates each handler with its group and handler indices. Keep
+// surviving handlers in order and move their entire state when indices shift.
+fn prepare_hook_state<'a>(
+    target: &'a SetupTarget,
+    old: StopKeys,
+    root: &Value,
+) -> Result<Option<ConfigUpdate<'a>>, String> {
+    let Some(path) = target.codex_config_path.as_deref() else {
+        return Ok(None);
+    };
+    let new = stop_keys(root, &target.hook_path)?;
+    let (mut document, existed) = read_codex_config(path)?;
+    let config = document.as_table_mut();
+    let managed = new.managed.first();
+    if managed.is_some() {
+        ensure_table(config, "features", path)?["hooks"] = value(true);
+    }
+    if managed.is_some() || config.get("hooks").and_then(|h| h.get("state")).is_some() {
+        let state = ensure_table(ensure_table(config, "hooks", path)?, "state", path)?;
+        for key in old.managed {
+            if Some(&key) != managed {
+                state.remove(&key);
+            }
+        }
+        // Deletions can only shift handlers towards earlier positions.
+        for (from, to) in old.other.into_iter().zip(new.other) {
+            if from == to {
+                continue;
+            }
+            if state.contains_key(&to) {
+                return Err(format!(
+                    "cannot move hook state from {from} to occupied key {to}"
+                ));
+            }
+            if let Some(entry) = state.remove(&from) {
+                state.insert(&to, entry);
+            }
+        }
+        if let Some(key) = managed {
+            ensure_table(state, key, path)?["enabled"] = value(true);
         }
     }
-    if !removed {
-        return Ok(FileChange {
-            path: path.to_owned(),
-            action: ChangeKind::Unchanged,
-        });
-    }
-    install_file(path, document.to_string().as_bytes(), 0o600, dry_run, true)
+    Ok(Some(ConfigUpdate {
+        path,
+        document,
+        existed,
+    }))
 }
 
 fn read_codex_config(path: &Path) -> Result<(DocumentMut, bool), String> {
