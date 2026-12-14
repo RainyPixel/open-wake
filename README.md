@@ -71,7 +71,7 @@ cargo install --path . --locked
 ```
 
 <!-- x-release-please-start-version -->
-The version of this checkout is `v0.4.2`. To pin a signed release, supply
+The version of this checkout is `v0.5.0`. To pin a signed release, supply
 its tag with `--version`.
 <!-- x-release-please-end -->
 

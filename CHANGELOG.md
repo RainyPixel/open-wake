@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.0](https://github.com/RainyPixel/open-wake/compare/v0.4.2...v0.5.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** use job spec v2 and the installer for upgrades.
+* **core:** require v4 conditions and v2 leases. Use scope user. An inaccessible configured runtime directory now fails registration.
+
+### Features
+
+* **cli:** recover jobs and collect old logs ([3437b6b](https://github.com/RainyPixel/open-wake/commit/3437b6beeab0653e069f3c1d3f08f6498582b6b6))
+* **core:** separate job results from waits ([60ca519](https://github.com/RainyPixel/open-wake/commit/60ca519ad78925aa2aac187f53b5e8d10f3c555e))
+* **release:** verify signed archives on install ([5164d97](https://github.com/RainyPixel/open-wake/commit/5164d971d03d2b67169eaf7622edbff8b73598b0))
+
+
+### Bug Fixes
+
+* **jobs:** preserve supervision across startup ([f76301f](https://github.com/RainyPixel/open-wake/commit/f76301fc829c2c5fe490e963e89477af3aac1e46))
+* **setup:** preserve neighboring hook settings ([2a59f61](https://github.com/RainyPixel/open-wake/commit/2a59f6126ddc08e1a5e6f9f0b4a65e4b624994a6))
+* **skill:** prefer native waits in sandboxes ([2acb6ff](https://github.com/RainyPixel/open-wake/commit/2acb6ffa793fee2a5b48262fd3ce4e279a5034a9))
+
 ## [0.4.2](https://github.com/RainyPixel/open-wake/compare/v0.4.1...v0.4.2) (2026-09-24)
 
 
