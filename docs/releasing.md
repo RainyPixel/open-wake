@@ -2,7 +2,7 @@
 
 Release Please is the only release authority. It reads Conventional Commits on
 `main`, maintains one release pull request, and updates `Cargo.toml`,
-`Cargo.lock`, `CHANGELOG.md`, the pinned README example, and
+`Cargo.lock`, `CHANGELOG.md`, the README version marker, and
 `.release-please-manifest.json` together.
 
 ## Normal release
@@ -15,8 +15,12 @@ Release Please is the only release authority. It reads Conventional Commits on
    `.github/workflows/release-please.yml`.
 3. Confirm its CI run and version/changelog diff, then merge it.
 4. Release Please creates a draft GitHub Release. The same workflow tests and
-   builds all four native archives, uploads one `SHA256SUMS`, and publishes the
-   draft only after every build succeeds.
+   builds four native archives. Each runner extracts its archive and checks
+   version, setup and uninstall with a disposable home. The publish job
+   requires the release commit to match the workflow run on `main`. It
+   [attests](https://github.com/actions/attest/tree/v4.2.2) the four archives
+   and `SHA256SUMS`, verifies provenance, uploads the assets, then reads
+   back the draft and checks all digests before publication.
 5. Read back the published release, assets, checksums, and installed binary
    version before declaring release closure.
 
@@ -43,7 +47,7 @@ The native matrix is:
 - x86_64 macOS
 - aarch64 macOS
 
-Asset names are a public installer and updater contract:
+The installer expects these asset names.
 
 ```text
 open-wake-x86_64-unknown-linux-musl.tar.gz
@@ -53,4 +57,13 @@ open-wake-aarch64-apple-darwin.tar.gz
 SHA256SUMS
 ```
 
-Do not rename these without updating both `install.sh` and `src/update.rs`.
+Keep asset names in sync with `install.sh`. The same script handles
+installation and upgrades. Run `sh tests/installer.sh` for offline failure
+cases and platform mapping. These tests substitute the GitHub CLI. A
+signed release is required for end-to-end verification with
+[`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify).
+
+Before a release, run the [Codex probes](app-server.md#reproduce) on the last
+verified and current CLI versions. Use the candidate binary in a separate
+profile with an explicitly reviewed hook for live tests. Keep results from
+installed builds separate from checkout tests.

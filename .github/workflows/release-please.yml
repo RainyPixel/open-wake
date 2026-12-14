@@ -106,6 +106,20 @@ jobs:
           chmod 0755 staging/open-wake
           tar -C staging -czf "$asset" open-wake README.md LICENSE
           shasum -a 256 "$asset" >"$asset.sha256"
+      - name: Smoke test packaged binary on its native runner
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          tar -xzf "open-wake-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/package"
+          export HOME="$RUNNER_TEMP/package"
+          export CODEX_HOME="$HOME/.codex"
+          test "$("$HOME/open-wake" --version)" = "open-wake ${RELEASE_TAG#v}"
+          "$HOME/open-wake" setup --scope user
+          test -f "$CODEX_HOME/hooks.json"
+          "$HOME/open-wake" uninstall --scope user
+          test ! -f "$CODEX_HOME/hooks.json"
       - uses: actions/upload-artifact@v7
         with:
           name: open-wake-${{ matrix.target }}
@@ -122,20 +136,43 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - name: Build checksum manifest
+      - name: Check release source and archive checksums
+        env:
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+        working-directory: dist
         run: |
-          cat dist/*.sha256 | sort --key=2 >dist/SHA256SUMS
-          rm dist/*.sha256
-      - name: Upload assets and publish draft
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$RELEASE_SHA"
+          cat ./*.sha256 | sort --key=2 >SHA256SUMS
+          test "$(wc -l <SHA256SUMS)" -eq 4
+          sha256sum --strict -c SHA256SUMS
+      - name: Sign release provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          create-storage-record: false
+      - name: Verify provenance and publish the verified draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
+          for artifact in dist/*.tar.gz dist/SHA256SUMS; do
+            gh attestation verify "$artifact" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/release-please.yml" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+          done
           gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
+          gh release download "$RELEASE_TAG" --dir readback
+          cmp dist/SHA256SUMS readback/SHA256SUMS
+          (cd readback && sha256sum --strict -c SHA256SUMS)
           gh release edit "$RELEASE_TAG" --draft=false --latest
