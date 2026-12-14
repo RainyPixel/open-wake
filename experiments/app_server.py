@@ -65,8 +65,8 @@ class Client:
         )
         socket.send(json.dumps({"method": "initialized"}))
 
-    def receive(self):
-        message = json.loads(self.socket.recv(timeout=15))
+    def receive(self, *, timeout=15):
+        message = json.loads(self.socket.recv(timeout=timeout))
         if "error" in message:
             raise RuntimeError(message["error"])
         if message.get("method") == "turn/completed":

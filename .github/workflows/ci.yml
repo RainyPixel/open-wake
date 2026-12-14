@@ -52,6 +52,26 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
+      - run: sh tests/installer.sh
+
+  codex:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked
+      - name: Install pinned Codex and fixture dependencies
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex" @openai/codex@0.177.4
+          echo "$RUNNER_TEMP/codex/node_modules/.bin" >>"$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/fixture"
+          "$RUNNER_TEMP/fixture/bin/pip" install websockets==15.0.1
+      - name: Exercise both Code Mode settings with a local model
+        run: |
+          codex --version
+          "$RUNNER_TEMP/fixture/bin/python" experiments/app_server.py
+          "$RUNNER_TEMP/fixture/bin/python" experiments/delivery.py
 
   lint:
     runs-on: ubuntu-latest
