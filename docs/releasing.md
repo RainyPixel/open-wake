@@ -23,8 +23,10 @@ Release Please is the only release authority. It reads Conventional Commits on
    [attests](https://github.com/actions/attest/tree/v4.2.2) the four archives
    and `SHA256SUMS`, verifies provenance, uploads the assets, then reads
    back the draft and checks all digests before publication.
-5. Read back the published release, assets, checksums, and installed binary
-   version before declaring release closure.
+5. Confirm that the four post-publication jobs download the signed
+   release, install it, replace the binary and uninstall the integration.
+   Check the published release, assets and checksums. A failure at this
+   stage leaves the release public. Investigate before retrying.
 
 Do not edit package versions, the manifest, release tags, or changelog entries
 by hand, and do not run `cog bump`. Cocogitto validates commit history only.
@@ -64,7 +66,8 @@ installation and upgrades. Run `sh tests/installer.sh` for offline failure
 cases and platform mapping. With a native archive and its checksum in the
 current directory, run `sh tests/installer.sh TARGET VERSION` with the
 Rust target and version without the leading `v`. Both tests substitute
-the GitHub CLI, including its attestation responses. A signed release is required for end-to-end verification with
+the GitHub CLI, including its attestation responses. A signed release is
+required for end-to-end verification with
 [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify).
 
 Before a release, run the [Codex probes](app-server.md#reproduce) on the last

@@ -54,19 +54,20 @@ the executable. With a scope, it previews setup before replacement and
 applies setup afterwards. A later configuration error may require rerunning
 setup. The binary and configuration are separate writes.
 
-**Build this checkout from source until the first signed release.**
-The v0.4.2 archives lack attestations and the new installer rejects them.
-Use Rust 1.88 or later.
-
-```console
-cargo install --path . --locked
-```
-
 For signed releases, run the reviewed installer from the checkout.
-Omit `--version` to resolve the latest release once.
+Omit `--version` to resolve the latest release once. If you have an older
+installation, [prepare for the upgrade](#upgrading-existing-installations)
+first.
 
 ```console
 sh ./install.sh --scope user
+```
+
+The installer rejects unsigned archives, including v0.4.2. To build this
+checkout from source, use Rust 1.88 or later.
+
+```console
+cargo install --path . --locked
 ```
 
 <!-- x-release-please-start-version -->
@@ -100,10 +101,17 @@ review. Setup never grants trust silently.
 
 ## Upgrading existing installations
 
-Finish outstanding waits before switching versions. This checkout requires
-version 4 conditions, version 2 hook leases and version 2 job specifications.
-It does not migrate old state. Preserve any records or logs you need. Old
-jobs are reported as unavailable and excluded from garbage collection.
+This checkout requires version 4 conditions, version 2 hook leases and
+version 2 job specifications. There is no automatic migration.
+
+When upgrading from v0.4.2 or earlier, finish all waits and stop the old
+hooks first. Archive the old private condition directory outside its active
+path, or configure a fresh private `OPEN_WAKE_STATE_DIR` for both the CLI and
+the hook. Check the directory with `doctor`. Even a completed old condition
+can block `arm` and `Stop` in its thread and prevent `gc` across threads.
+
+Keep the job history and logs separately. Old jobs are reported as
+unavailable and excluded from garbage collection.
 
 Setup records checksums of the two installed skill files. Local changes
 and unrecognized files are preserved. Setup and uninstall report

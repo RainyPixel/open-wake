@@ -118,3 +118,36 @@ jobs:
           cmp dist/SHA256SUMS readback/SHA256SUMS
           (cd readback && sha256sum --strict -c SHA256SUMS)
           gh release edit "$RELEASE_TAG" --draft=false --latest
+
+  verify-install:
+    needs: [release-please, publish]
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the published installer and signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+        shell: bash
+        run: |
+          export HOME="$RUNNER_TEMP/installed"
+          export CODEX_HOME="$HOME/.codex"
+          export PATH="$HOME/.local/bin:$PATH"
+          sh install.sh --version "$RELEASE_TAG" --scope user
+          test "$(open-wake --version)" = "open-wake ${RELEASE_TAG#v}"
+          test -f "$CODEX_HOME/hooks.json"
+          mv "$HOME/.local/bin/open-wake" "$HOME/first-install"
+          printf 'old binary\n' >"$HOME/.local/bin/open-wake"
+          sh install.sh --version "$RELEASE_TAG" --scope user
+          cmp "$HOME/first-install" "$HOME/.local/bin/open-wake"
+          open-wake uninstall --scope user
+          test ! -f "$CODEX_HOME/hooks.json"
