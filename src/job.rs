@@ -1,12 +1,13 @@
 use crate::JobReference;
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +16,8 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const CHILD_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const SUPERVISOR_START_TIMEOUT: Duration = Duration::from_secs(5);
 const SUPERVISOR_START_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-pub const STALE_AFTER: Duration = Duration::from_secs(30);
+const JOB_SPEC_VERSION: u8 = 2;
+pub const STALE_AFTER: Duration = Duration::from_secs(5);
 static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +25,7 @@ pub struct JobSpec {
     pub version: u8,
     pub id: String,
     pub session_id: String,
+    pub state_dir: PathBuf,
     pub label: Option<String>,
     pub cwd: PathBuf,
     pub command: Vec<String>,
@@ -43,6 +46,38 @@ pub struct JobResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutcome {
+    ExitCode(i32),
+    Signal(i32),
+    Unknown,
+}
+
+impl fmt::Display for JobOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExitCode(code) => write!(f, "exit code {code}"),
+            Self::Signal(signal) => write!(f, "signal {signal}"),
+            Self::Unknown => f.write_str("outcome unknown"),
+        }
+    }
+}
+
+impl JobResult {
+    fn outcome(&self) -> Result<JobOutcome, String> {
+        if self.version != 1 {
+            return Err(format!("unsupported job result version {}", self.version));
+        }
+        match (self.exit_code, self.signal, &self.error) {
+            (Some(code @ 0..=255), None, None) => Ok(JobOutcome::ExitCode(code)),
+            (None, Some(signal @ 1..=127), None) => Ok(JobOutcome::Signal(signal)),
+            (None, None, Some(_)) => Ok(JobOutcome::Unknown),
+            _ => Err("invalid job result".to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
@@ -56,6 +91,7 @@ pub enum JobState {
 #[derive(Debug, Clone, Serialize)]
 pub struct JobSnapshot {
     pub id: String,
+    pub state_dir: PathBuf,
     pub label: Option<String>,
     pub state: JobState,
     pub supervisor_pid: Option<u32>,
@@ -76,7 +112,10 @@ impl JobSnapshot {
     }
 
     pub fn summary(&self) -> String {
-        let label = self.label.as_deref().unwrap_or(&self.id);
+        let label = match &self.label {
+            Some(label) => format!("{} ({label})", self.id),
+            None => self.id.clone(),
+        };
         match self.state {
             JobState::Starting => format!(
                 "job `{label}` is starting; log: {}",
@@ -88,13 +127,7 @@ impl JobSnapshot {
             ),
             JobState::Completed => {
                 let result = self.result.as_ref().expect("completed job has a result");
-                let outcome = if let Some(code) = result.exit_code {
-                    format!("exit code {code}")
-                } else if let Some(signal) = result.signal {
-                    format!("signal {signal}")
-                } else {
-                    "unknown process status".to_owned()
-                };
+                let outcome = result.outcome().expect("validated job result");
                 format!(
                     "job `{label}` completed with {outcome} after {}; log: {}",
                     humantime::format_duration(Duration::from_millis(result.duration_ms)),
@@ -144,8 +177,24 @@ fn choose_job_root(preferred: Option<PathBuf>, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
+// A new attachment and a history sweep must not pass one another.
+pub fn lock_history(root: &Path) -> Result<File, String> {
+    crate::lock_exclusive(File::open(root).map_err(io_error("open job root"))?)
+}
+
+pub(crate) fn canonical_state_dir(path: &Path) -> Result<PathBuf, String> {
+    // Recreate an expired runtime directory without chmod on unrelated paths.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .and_then(|()| path.canonicalize())
+        .map_err(|error| format!("cannot prepare state directory {}: {error}. The command and Stop hook need the same private directory. Use native waiting if permissions differ", path.display()))
+}
+
 pub fn prepare(
     root: &Path,
+    state_dir: &Path,
     session_id: String,
     label: Option<String>,
     cwd: PathBuf,
@@ -160,6 +209,7 @@ pub fn prepare(
             cwd.display()
         ));
     }
+    let state_dir = canonical_state_dir(state_dir)?;
     crate::state::ensure_state_dir(root).map_err(io_error("create job root"))?;
     let root = root
         .canonicalize()
@@ -171,9 +221,10 @@ pub fn prepare(
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("secure job directory {}: {error}", directory.display()))?;
     let spec = JobSpec {
-        version: 1,
+        version: JOB_SPEC_VERSION,
         id,
         session_id,
+        state_dir,
         label,
         cwd,
         command,
@@ -201,7 +252,6 @@ pub fn reference(root: &Path, spec: &JobSpec) -> Result<JobReference, String> {
     Ok(JobReference {
         id: spec.id.clone(),
         root,
-        log_path: spec.log_path.clone(),
     })
 }
 
@@ -222,6 +272,9 @@ pub fn discard_prepared(root: &Path, id: &str) {
 
 pub fn spawn_supervisor(binary: &Path, root: &Path, id: &str) -> Result<u32, String> {
     let directory = checked_job_dir(root, id)?;
+    // Hold the launch gate until we accept startup or stop the supervisor.
+    // The launcher must never wait for the supervisor's fsync on timeout.
+    let _gate = lock_startup(&directory)?;
     let mut command = Command::new(binary);
     command
         .arg("supervise")
@@ -241,16 +294,25 @@ pub fn spawn_supervisor(binary: &Path, root: &Path, id: &str) -> Result<u32, Str
     let mut child = command
         .spawn()
         .map_err(|error| format!("start detached job supervisor: {error}"))?;
-    let pid = child.id();
-    let deadline = Instant::now() + SUPERVISOR_START_TIMEOUT;
+    wait_for_startup(
+        &mut child,
+        &directory,
+        Instant::now() + SUPERVISOR_START_TIMEOUT,
+    )
+}
+
+fn lock_startup(directory: &Path) -> Result<File, String> {
+    crate::lock_exclusive(File::open(directory).map_err(io_error("open job directory"))?)
+}
+
+fn wait_for_startup(child: &mut Child, directory: &Path, deadline: Instant) -> Result<u32, String> {
     loop {
+        // Check for a published result *after* observing a fast supervisor exit.
+        let status = child.try_wait();
         if directory.join("heartbeat").exists() || directory.join("result.json").exists() {
-            return Ok(pid);
+            return Ok(child.id());
         }
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("observe detached job supervisor startup: {error}"))?
-        {
+        if let Some(status) = status.map_err(io_error("observe detached job supervisor startup"))? {
             return Err(format!(
                 "detached job supervisor exited with {status} before acknowledging startup"
             ));
@@ -278,7 +340,12 @@ pub fn supervise(directory: &Path) -> Result<(), String> {
 fn supervise_inner(directory: &Path) -> Result<(), String> {
     let spec_path = directory.join("job.json");
     let mut spec: JobSpec = read_json(&spec_path).map_err(io_error("read job specification"))?;
+    if spec.version != JOB_SPEC_VERSION || spec.command.is_empty() {
+        return Err("invalid job specification".to_owned());
+    }
     write_heartbeat(directory).map_err(io_error("write supervisor heartbeat"))?;
+    // A late heartbeat cannot race a timeout into launching the command.
+    drop(lock_startup(directory)?);
     let output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -298,16 +365,17 @@ fn supervise_inner(directory: &Path) -> Result<(), String> {
         .stderr(Stdio::from(error_output))
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("start job command {:?}: {error}", spec.command))?;
+        .map_err(|error| format!("start job command: {error}"))?;
     spec.supervisor_pid = Some(std::process::id());
     spec.child_pid = Some(child.id());
     spec.started_at_ms = Some(started_at_ms);
-    write_json(&spec_path, &spec).map_err(io_error("update job specification"))?;
+    // After spawn, metadata failures must not abandon the child or hide its exit.
+    let _ = write_json(&spec_path, &spec);
 
     let mut last_heartbeat = std::time::Instant::now();
     loop {
         if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-            write_heartbeat(directory).map_err(io_error("refresh supervisor heartbeat"))?;
+            let _ = write_heartbeat(directory);
             last_heartbeat = std::time::Instant::now();
         }
         match child.try_wait() {
@@ -331,47 +399,86 @@ fn supervise_inner(directory: &Path) -> Result<(), String> {
     }
 }
 
-pub fn snapshot(root: &Path, id: &str) -> Result<JobSnapshot, String> {
-    snapshot_at(root, id, now_ms())
-}
-
-fn snapshot_at(root: &Path, id: &str, observed_at_ms: u64) -> Result<JobSnapshot, String> {
-    let directory = checked_job_dir(root, id)?;
+fn read_spec(directory: &Path, id: &str) -> Result<JobSpec, String> {
+    if directory.is_symlink() {
+        return Err("job directory cannot be a symbolic link".to_owned());
+    }
     let spec: JobSpec =
         read_json(&directory.join("job.json")).map_err(io_error("read job specification"))?;
+    if spec.version != JOB_SPEC_VERSION
+        || spec.id != id
+        || spec.command.is_empty()
+        || !spec.state_dir.is_absolute()
+    {
+        return Err("invalid job specification".to_owned());
+    }
+    Ok(spec)
+}
+
+pub(crate) fn lock_initial_wait(
+    reference: &JobReference,
+    state_dir: &Path,
+    session: &str,
+) -> Result<File, String> {
+    let lock = lock_history(&reference.root)?;
+    let dir = checked_job_dir(&reference.root, &reference.id)?;
+    let spec = read_spec(&dir, &reference.id)?;
+    if spec.session_id != session
+        || spec.state_dir != canonical_state_dir(state_dir)?
+        || spec.log_path != dir.join("output.log")
+        || !reference.root.is_absolute()
+        || reference
+            .root
+            .canonicalize()
+            .map_err(io_error("resolve job root"))?
+            != reference.root
+    {
+        return Err(
+            "initial job wait must use its recorded session, state directory and job root".into(),
+        );
+    }
+    Ok(lock)
+}
+
+pub fn snapshot(root: &Path, id: &str) -> Result<JobSnapshot, String> {
+    snapshot_at(root, id, now_ms)
+}
+
+fn snapshot_at(root: &Path, id: &str, clock: impl FnOnce() -> u64) -> Result<JobSnapshot, String> {
+    let directory = checked_job_dir(root, id)?;
+    let spec = read_spec(&directory, id)?;
+    // A published result takes precedence over heartbeat loss or corruption.
+    let heartbeat = read_heartbeat(&directory);
+    let observed_at_ms = clock();
     let result = match read_json::<JobResult>(&directory.join("result.json")) {
         Ok(result) => Some(result),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("read job result: {error}")),
     };
-    let heartbeat_at_ms = match fs::read_to_string(directory.join("heartbeat")) {
-        Ok(value) => Some(
-            value
-                .trim()
-                .parse::<u64>()
-                .map_err(|error| format!("parse job heartbeat: {error}"))?,
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("read job heartbeat: {error}")),
-    };
-    let state = if let Some(result) = &result {
-        if result.error.is_some() {
-            JobState::SupervisorFailed
-        } else {
-            JobState::Completed
-        }
+    let (state, heartbeat_at_ms) = if let Some(result) = &result {
+        let state = match result.outcome()? {
+            JobOutcome::Unknown => JobState::SupervisorFailed,
+            _ => JobState::Completed,
+        };
+        (state, heartbeat.ok().flatten())
     } else {
+        let heartbeat_at_ms = heartbeat?;
         let last_observed = heartbeat_at_ms.unwrap_or(spec.created_at_ms);
-        if observed_at_ms.saturating_sub(last_observed) > duration_ms(STALE_AFTER) {
+        let state = if (heartbeat_at_ms.is_none() && spec.started_at_ms.is_some())
+            || last_observed > observed_at_ms.saturating_add(duration_ms(HEARTBEAT_INTERVAL))
+            || observed_at_ms.saturating_sub(last_observed) > duration_ms(STALE_AFTER)
+        {
             JobState::Stale
         } else if heartbeat_at_ms.is_some() {
             JobState::Running
         } else {
             JobState::Starting
-        }
+        };
+        (state, heartbeat_at_ms)
     };
     Ok(JobSnapshot {
         id: spec.id,
+        state_dir: spec.state_dir,
         label: spec.label,
         state,
         supervisor_pid: spec.supervisor_pid,
@@ -384,7 +491,44 @@ fn snapshot_at(root: &Path, id: &str, observed_at_ms: u64) -> Result<JobSnapshot
     })
 }
 
-pub fn list(root: &Path) -> Result<Vec<JobSnapshot>, String> {
+fn read_heartbeat(directory: &Path) -> Result<Option<u64>, String> {
+    match fs::read_to_string(directory.join("heartbeat")) {
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|error| format!("parse job heartbeat: {error}")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read job heartbeat: {error}")),
+    }
+}
+
+pub(crate) fn observe(reference: &JobReference) -> Result<Option<JobOutcome>, String> {
+    let snapshot = snapshot(&reference.root, &reference.id)?;
+    if snapshot.state == JobState::Stale {
+        return Err("supervisor heartbeat lost".to_owned());
+    }
+    match snapshot.result {
+        Some(result) => match &result.error {
+            Some(error) => Err(format!("supervisor failed: {error}")),
+            None => result.outcome().map(Some),
+        },
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum JobEntry {
+    Available(JobSnapshot),
+    Unavailable {
+        id: String,
+        state: &'static str,
+        error: String,
+    },
+}
+
+pub fn list(root: &Path) -> Result<Vec<JobEntry>, String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -401,9 +545,19 @@ pub fn list(root: &Path) -> Result<Vec<JobSnapshot>, String> {
             continue;
         }
         let id = entry.file_name().to_string_lossy().into_owned();
-        jobs.push(snapshot(root, &id)?);
+        jobs.push(match snapshot(root, &id) {
+            Ok(job) => JobEntry::Available(job),
+            Err(error) => JobEntry::Unavailable {
+                id,
+                state: "unavailable",
+                error,
+            },
+        });
     }
-    jobs.sort_by_key(|job| job.created_at_ms);
+    jobs.sort_by_key(|entry| match entry {
+        JobEntry::Available(job) => job.created_at_ms,
+        JobEntry::Unavailable { .. } => u64::MAX,
+    });
     Ok(jobs)
 }
 
@@ -526,17 +680,16 @@ mod tests {
         let root = TestDir::new();
         let spec = prepare(
             &root.0,
+            &root.0,
             "thread".to_owned(),
             Some("build".to_owned()),
             root.0.clone(),
             vec!["true".to_owned()],
         )
         .unwrap();
-        let snapshot = snapshot_at(
-            &root.0,
-            &spec.id,
-            spec.created_at_ms + duration_ms(STALE_AFTER) + 1,
-        )
+        let snapshot = snapshot_at(&root.0, &spec.id, || {
+            spec.created_at_ms + duration_ms(STALE_AFTER) + 1
+        })
         .unwrap();
         assert_eq!(snapshot.state, JobState::Stale);
         assert!(snapshot.result.is_none());
@@ -561,9 +714,75 @@ mod tests {
     }
 
     #[test]
+    fn published_result_wins_over_supervisor_exit() {
+        let root = TestDir::new();
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        fs::write(root.0.join("result.json"), "{}").unwrap();
+        assert_eq!(
+            wait_for_startup(
+                &mut child,
+                &root.0,
+                Instant::now() + SUPERVISOR_START_TIMEOUT
+            )
+            .unwrap(),
+            child.id()
+        );
+    }
+
+    #[test]
+    fn acknowledged_supervisor_survives_startup_deadline() {
+        let root = TestDir::new();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        write_heartbeat(&root.0).unwrap();
+        assert_eq!(
+            wait_for_startup(&mut child, &root.0, Instant::now()).unwrap(),
+            child.id()
+        );
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn unconfirmed_supervisor_is_reaped_on_timeout() {
+        let root = TestDir::new();
+        let _gate = lock_startup(&root.0).unwrap();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let error = wait_for_startup(&mut child, &root.0, Instant::now()).unwrap_err();
+        assert!(error.contains("did not acknowledge"));
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+    }
+
+    #[test]
+    fn failed_heartbeat_refresh_preserves_command_exit() {
+        let root = TestDir::new();
+        let spec = prepare(
+            &root.0,
+            &root.0,
+            "thread".to_owned(),
+            None,
+            root.0.clone(),
+            vec![
+                "sh".into(),
+                "-c".into(),
+                r#"cd "$OPEN_WAKE_JOB_ID" && rm heartbeat && mkdir heartbeat && sleep 2 && exit 7"#
+                    .into(),
+            ],
+        )
+        .unwrap();
+        supervise(&root.0.join(&spec.id)).unwrap();
+        let snapshot = snapshot(&root.0, &spec.id).unwrap();
+        assert_eq!(snapshot.state, JobState::Completed);
+        assert_eq!(snapshot.result.unwrap().exit_code, Some(7));
+    }
+
+    #[test]
     fn launcher_rejects_a_supervisor_without_startup_acknowledgement() {
         let root = TestDir::new();
         let spec = prepare(
+            &root.0,
             &root.0,
             "thread".to_owned(),
             Some("build".to_owned()),

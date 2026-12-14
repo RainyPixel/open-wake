@@ -1,6 +1,7 @@
 use crate::{HOOK_TIMEOUT_SECONDS, shell_quote};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -11,8 +12,13 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 pub const MANAGED_STATUS_MESSAGE: &str = "open-wake: waiting for armed condition";
 const HOOK_DESCRIPTION: &str = "Resume Codex when an armed local condition completes.";
-const SKILL_MD: &str = include_str!("../skills/open-wake/SKILL.md");
-const OPENAI_YAML: &str = include_str!("../skills/open-wake/agents/openai.yaml");
+const SKILL_FILES: [(&str, &[u8]); 2] = [
+    ("SKILL.md", include_bytes!("../skills/open-wake/SKILL.md")),
+    (
+        "agents/openai.yaml",
+        include_bytes!("../skills/open-wake/agents/openai.yaml"),
+    ),
+];
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -120,12 +126,9 @@ pub fn managed_hook_config(command: &str) -> Value {
 pub fn setup(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, String> {
     let mut changes = Vec::new();
     let (mut root, existed) = read_hook_root(&target.hook_path)?;
-    let old_state_keys = managed_hook_state_keys(&root, &target.hook_path)?;
+    let old = stop_keys(&root, &target.hook_path)?;
     merge_managed_hook(&mut root, &target.hook_command)?;
-    let new_state_keys = managed_hook_state_keys(&root, &target.hook_path)?;
-    let new_state_key = new_state_keys
-        .first()
-        .ok_or_else(|| "managed Stop hook has no Codex state key".to_owned())?;
+    let config = prepare_hook_state(target, old, &root)?;
     let hook_bytes = pretty_json(&root)?;
     changes.push(install_file(
         &target.hook_path,
@@ -134,28 +137,10 @@ pub fn setup(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, String>
         dry_run,
         existed,
     )?);
-    if let Some(config_path) = &target.codex_config_path {
-        changes.push(enable_hook_state(
-            config_path,
-            &old_state_keys,
-            new_state_key,
-            dry_run,
-        )?);
+    if let Some(config) = config {
+        changes.push(config.install(dry_run)?);
     }
-    changes.push(install_file(
-        &target.skill_dir.join("SKILL.md"),
-        SKILL_MD.as_bytes(),
-        0o644,
-        dry_run,
-        target.skill_dir.join("SKILL.md").exists(),
-    )?);
-    changes.push(install_file(
-        &target.skill_dir.join("agents/openai.yaml"),
-        OPENAI_YAML.as_bytes(),
-        0o644,
-        dry_run,
-        target.skill_dir.join("agents/openai.yaml").exists(),
-    )?);
+    changes.extend(manage_skill(target, SkillAction::Install, dry_run)?);
     Ok(SetupReport {
         scope: target.scope,
         dry_run,
@@ -168,9 +153,10 @@ pub fn uninstall(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, Str
 
     if target.hook_path.exists() {
         let (mut root, _) = read_hook_root(&target.hook_path)?;
-        let state_keys = managed_hook_state_keys(&root, &target.hook_path)?;
-        let removed = remove_managed_hooks(&mut root)?;
-        if removed {
+        let old = stop_keys(&root, &target.hook_path)?;
+        if !old.managed.is_empty() {
+            edit_managed_hooks(&mut root, None)?;
+            let config = prepare_hook_state(target, old, &root)?;
             if is_empty_managed_hook_file(&root) {
                 if !dry_run {
                     fs::remove_file(&target.hook_path).map_err(|error| {
@@ -191,14 +177,14 @@ pub fn uninstall(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, Str
                     true,
                 )?);
             }
+            if let Some(config) = config {
+                changes.push(config.install(dry_run)?);
+            }
         } else {
             changes.push(FileChange {
                 path: target.hook_path.clone(),
                 action: ChangeKind::Missing,
             });
-        }
-        if removed && let Some(config_path) = &target.codex_config_path {
-            changes.push(remove_hook_state(config_path, &state_keys, dry_run)?);
         }
     } else {
         changes.push(FileChange {
@@ -207,22 +193,9 @@ pub fn uninstall(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, Str
         });
     }
 
-    changes.push(remove_owned_file(
-        &target.skill_dir.join("SKILL.md"),
-        SKILL_MD.as_bytes(),
-        dry_run,
-    )?);
-    changes.push(remove_owned_file(
-        &target.skill_dir.join("agents/openai.yaml"),
-        OPENAI_YAML.as_bytes(),
-        dry_run,
-    )?);
-    if !dry_run {
-        remove_if_empty(&target.skill_dir.join("agents"))?;
-        remove_if_empty(&target.skill_dir)?;
-        if let Some(parent) = target.hook_path.parent() {
-            remove_if_empty(parent)?;
-        }
+    changes.extend(manage_skill(target, SkillAction::Remove, dry_run)?);
+    if !dry_run && let Some(parent) = target.hook_path.parent() {
+        remove_if_empty(parent)?;
     }
 
     Ok(SetupReport {
@@ -304,7 +277,7 @@ fn read_managed_hook_state(target: &SetupTarget) -> Result<Option<(String, Table
         .as_ref()
         .ok_or_else(|| "Codex user config path is unavailable".to_owned())?;
     let (root, _) = read_hook_root(&target.hook_path)?;
-    let state_keys = managed_hook_state_keys(&root, &target.hook_path)?;
+    let state_keys = stop_keys(&root, &target.hook_path)?.managed;
     if state_keys.len() != 1 {
         return Err(format!(
             "expected one managed Stop hook state key, found {}",
@@ -330,21 +303,27 @@ fn read_managed_hook_state(target: &SetupTarget) -> Result<Option<(String, Table
 }
 
 pub fn inspect_skill(target: &SetupTarget) -> Result<(), String> {
-    inspect_file(&target.skill_dir.join("SKILL.md"), SKILL_MD.as_bytes())?;
-    inspect_file(
-        &target.skill_dir.join("agents/openai.yaml"),
-        OPENAI_YAML.as_bytes(),
-    )
+    for change in manage_skill(target, SkillAction::Install, true)? {
+        if change.action != ChangeKind::Unchanged {
+            return Err(format!(
+                "{} is missing, stale or locally modified",
+                change.path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn managed_hook_group(command: &str) -> Value {
+    json!({ "hooks": [managed_handler(command)] })
+}
+
+fn managed_handler(command: &str) -> Value {
     json!({
-        "hooks": [{
-            "type": "command",
-            "command": command,
-            "timeout": HOOK_TIMEOUT_SECONDS,
-            "statusMessage": MANAGED_STATUS_MESSAGE
-        }]
+        "type": "command",
+        "command": command,
+        "timeout": HOOK_TIMEOUT_SECONDS,
+        "statusMessage": MANAGED_STATUS_MESSAGE
     })
 }
 
@@ -373,7 +352,9 @@ fn read_hook_root(path: &Path) -> Result<(Value, bool), String> {
 }
 
 fn merge_managed_hook(root: &mut Value, command: &str) -> Result<(), String> {
-    remove_managed_hooks(root)?;
+    if edit_managed_hooks(root, Some(command))? {
+        return Ok(());
+    }
     let object = root
         .as_object_mut()
         .ok_or_else(|| "hooks.json root must be an object".to_owned())?;
@@ -394,7 +375,7 @@ fn merge_managed_hook(root: &mut Value, command: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_managed_hooks(root: &mut Value) -> Result<bool, String> {
+fn edit_managed_hooks(root: &mut Value, command: Option<&str>) -> Result<bool, String> {
     let Some(object) = root.as_object_mut() else {
         return Err("hooks.json root must be an object".to_owned());
     };
@@ -410,7 +391,7 @@ fn remove_managed_hooks(root: &mut Value) -> Result<bool, String> {
     let stop = stop_value
         .as_array_mut()
         .ok_or_else(|| "hooks.json `hooks.Stop` must be an array".to_owned())?;
-    let mut removed = false;
+    let mut retained = false;
     stop.retain_mut(|group| {
         let Some(group_object) = group.as_object_mut() else {
             return true;
@@ -419,15 +400,25 @@ fn remove_managed_hooks(root: &mut Value) -> Result<bool, String> {
             return true;
         };
         let before = group_hooks.len();
-        group_hooks.retain(|handler| !is_managed_handler(handler));
-        let group_changed = before != group_hooks.len();
-        removed |= group_changed;
-        !(group_changed && group_hooks.is_empty())
+        group_hooks.retain_mut(|handler| {
+            if !is_managed_handler(handler) {
+                return true;
+            }
+            if let Some(command) = command
+                && !retained
+            {
+                *handler = managed_handler(command);
+                retained = true;
+                return true;
+            }
+            false
+        });
+        before == 0 || !group_hooks.is_empty()
     });
     if stop.is_empty() {
         hooks.remove("Stop");
     }
-    Ok(removed)
+    Ok(retained)
 }
 
 fn managed_handlers(root: &Value) -> Result<Vec<&Map<String, Value>>, String> {
@@ -466,23 +457,29 @@ fn managed_handlers(root: &Value) -> Result<Vec<&Map<String, Value>>, String> {
     Ok(handlers)
 }
 
-fn managed_hook_state_keys(root: &Value, hook_path: &Path) -> Result<Vec<String>, String> {
+#[derive(Default)]
+struct StopKeys {
+    managed: Vec<String>,
+    other: Vec<String>,
+}
+
+fn stop_keys(root: &Value, hook_path: &Path) -> Result<StopKeys, String> {
     let Some(object) = root.as_object() else {
         return Err("hooks.json root must be an object".to_owned());
     };
     let Some(hooks) = object.get("hooks") else {
-        return Ok(Vec::new());
+        return Ok(StopKeys::default());
     };
     let hooks = hooks
         .as_object()
         .ok_or_else(|| "hooks.json `hooks` must be an object".to_owned())?;
     let Some(stop) = hooks.get("Stop") else {
-        return Ok(Vec::new());
+        return Ok(StopKeys::default());
     };
     let stop = stop
         .as_array()
         .ok_or_else(|| "hooks.json `hooks.Stop` must be an array".to_owned())?;
-    let mut keys = Vec::new();
+    let mut keys = StopKeys::default();
     for (group_index, group) in stop.iter().enumerate() {
         let Some(group_hooks) = group
             .as_object()
@@ -492,75 +489,88 @@ fn managed_hook_state_keys(root: &Value, hook_path: &Path) -> Result<Vec<String>
             continue;
         };
         for (handler_index, handler) in group_hooks.iter().enumerate() {
+            let key = format!("{}:stop:{group_index}:{handler_index}", hook_path.display());
             if is_managed_handler(handler) {
-                keys.push(format!(
-                    "{}:stop:{group_index}:{handler_index}",
-                    hook_path.display()
-                ));
+                keys.managed.push(key);
+            } else {
+                keys.other.push(key);
             }
         }
     }
     Ok(keys)
 }
 
-fn enable_hook_state(
-    path: &Path,
-    old_keys: &[String],
-    new_key: &str,
-    dry_run: bool,
-) -> Result<FileChange, String> {
-    let (mut document, existed) = read_codex_config(path)?;
-    let root = document.as_table_mut();
-    let features = ensure_table(root, "features", path)?;
-    features["hooks"] = value(true);
-    let hooks = ensure_table(root, "hooks", path)?;
-    let state = ensure_table(hooks, "state", path)?;
-    for old_key in old_keys {
-        if old_key != new_key {
-            state.remove(old_key);
-        }
-    }
-    let hook = ensure_table(state, new_key, path)?;
-    hook["enabled"] = value(true);
-    install_file(
-        path,
-        document.to_string().as_bytes(),
-        0o600,
-        dry_run,
-        existed,
-    )
+struct ConfigUpdate<'a> {
+    path: &'a Path,
+    document: DocumentMut,
+    existed: bool,
 }
 
-fn remove_hook_state(
-    path: &Path,
-    state_keys: &[String],
-    dry_run: bool,
-) -> Result<FileChange, String> {
-    let (mut document, existed) = read_codex_config(path)?;
-    if !existed {
-        return Ok(FileChange {
-            path: path.to_owned(),
-            action: ChangeKind::Missing,
-        });
+impl ConfigUpdate<'_> {
+    fn install(self, dry_run: bool) -> Result<FileChange, String> {
+        if !self.existed && self.document.is_empty() {
+            return Ok(FileChange {
+                path: self.path.to_owned(),
+                action: ChangeKind::Missing,
+            });
+        }
+        install_file(
+            self.path,
+            self.document.to_string().as_bytes(),
+            0o600,
+            dry_run,
+            self.existed,
+        )
     }
-    let mut removed = false;
-    if let Some(state) = document
-        .get_mut("hooks")
-        .and_then(Item::as_table_mut)
-        .and_then(|hooks| hooks.get_mut("state"))
-        .and_then(Item::as_table_mut)
-    {
-        for key in state_keys {
-            removed |= state.remove(key).is_some();
+}
+
+// Codex associates each handler with its group and handler indices. Keep
+// surviving handlers in order and move their entire state when indices shift.
+fn prepare_hook_state<'a>(
+    target: &'a SetupTarget,
+    old: StopKeys,
+    root: &Value,
+) -> Result<Option<ConfigUpdate<'a>>, String> {
+    let Some(path) = target.codex_config_path.as_deref() else {
+        return Ok(None);
+    };
+    let new = stop_keys(root, &target.hook_path)?;
+    let (mut document, existed) = read_codex_config(path)?;
+    let config = document.as_table_mut();
+    let managed = new.managed.first();
+    if managed.is_some() {
+        ensure_table(config, "features", path)?["hooks"] = value(true);
+    }
+    if managed.is_some() || config.get("hooks").and_then(|h| h.get("state")).is_some() {
+        let state = ensure_table(ensure_table(config, "hooks", path)?, "state", path)?;
+        for key in old.managed {
+            if Some(&key) != managed {
+                state.remove(&key);
+            }
+        }
+        // Deletions can only shift handlers towards earlier positions.
+        for (from, to) in old.other.into_iter().zip(new.other) {
+            if from == to {
+                continue;
+            }
+            if state.contains_key(&to) {
+                return Err(format!(
+                    "cannot move hook state from {from} to occupied key {to}"
+                ));
+            }
+            if let Some(entry) = state.remove(&from) {
+                state.insert(&to, entry);
+            }
+        }
+        if let Some(key) = managed {
+            ensure_table(state, key, path)?["enabled"] = value(true);
         }
     }
-    if !removed {
-        return Ok(FileChange {
-            path: path.to_owned(),
-            action: ChangeKind::Unchanged,
-        });
-    }
-    install_file(path, document.to_string().as_bytes(), 0o600, dry_run, true)
+    Ok(Some(ConfigUpdate {
+        path,
+        document,
+        existed,
+    }))
 }
 
 fn read_codex_config(path: &Path) -> Result<(DocumentMut, bool), String> {
@@ -649,38 +659,140 @@ fn install_file(
     })
 }
 
-fn remove_owned_file(path: &Path, expected: &[u8], dry_run: bool) -> Result<FileChange, String> {
-    let current = match fs::read(path) {
-        Ok(current) => current,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(FileChange {
-                path: path.to_owned(),
-                action: ChangeKind::Missing,
-            });
-        }
-        Err(error) => return Err(format!("read {}: {error}", path.display())),
-    };
-    if current != expected {
-        return Ok(FileChange {
-            path: path.to_owned(),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkillAction {
+    Install,
+    Remove,
+}
+
+// FNV-1a detects local edits across upgrades. It is not a trust or provenance check.
+fn skill_checksum(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("{hash:016x}")
+}
+
+fn manage_skill(
+    target: &SetupTarget,
+    action: SkillAction,
+    dry_run: bool,
+) -> Result<Vec<FileChange>, String> {
+    let dir = &target.skill_dir;
+    let manifest = dir.join(".open-wake.json");
+    let retained = |path| {
+        Ok(vec![FileChange {
+            path,
             action: ChangeKind::RetainedModified,
+        }])
+    };
+    // Never follow a link inside .agents when replacing files or pruning directories.
+    for path in dir
+        .ancestors()
+        .take(3)
+        .chain([dir.join("agents").as_path()])
+    {
+        if path.is_symlink() || (path.exists() && !path.is_dir()) {
+            return retained(path.to_owned());
+        }
+    }
+    if manifest.is_symlink() || (manifest.exists() && !manifest.is_file()) {
+        return retained(manifest);
+    }
+
+    let tracked = manifest.exists();
+    let mut checksums = if tracked {
+        let bytes =
+            fs::read(&manifest).map_err(|error| format!("read {}: {error}", manifest.display()))?;
+        let Ok(saved) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) else {
+            return retained(manifest);
+        };
+        if saved.len() != SKILL_FILES.len()
+            || !SKILL_FILES.iter().all(|(name, _)| {
+                saved.get(*name).is_some_and(|sum| {
+                    sum.len() == 16 && sum.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            })
+        {
+            return retained(manifest);
+        }
+        saved
+    } else {
+        BTreeMap::new()
+    };
+
+    // Plan both files first so a foreign skill never receives a missing sibling.
+    let mut changes = Vec::new();
+    for (name, expected) in SKILL_FILES {
+        let path = dir.join(name);
+        let change = if path.is_symlink() || (path.exists() && !path.is_file()) {
+            ChangeKind::RetainedModified
+        } else {
+            match fs::read(&path) {
+                Ok(bytes)
+                    if bytes != expected
+                        && checksums.get(name) != Some(&skill_checksum(&bytes)) =>
+                {
+                    ChangeKind::RetainedModified
+                }
+                Ok(_) if action == SkillAction::Remove => ChangeKind::Removed,
+                Ok(bytes) if bytes == expected => ChangeKind::Unchanged,
+                Ok(_) => ChangeKind::Updated,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if action == SkillAction::Install {
+                        ChangeKind::Created
+                    } else {
+                        ChangeKind::Missing
+                    }
+                }
+                Err(error) => return Err(format!("read {}: {error}", path.display())),
+            }
+        };
+        if change == ChangeKind::RetainedModified {
+            if !tracked {
+                return retained(path);
+            }
+        } else {
+            checksums.insert(name.to_owned(), skill_checksum(expected));
+        }
+        changes.push(FileChange {
+            path,
+            action: change,
         });
     }
     if !dry_run {
-        fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))?;
+        for (change, (_, expected)) in changes.iter().zip(SKILL_FILES) {
+            match change.action {
+                ChangeKind::Created | ChangeKind::Updated => {
+                    atomic_write(&change.path, expected, 0o644)?
+                }
+                ChangeKind::Removed => fs::remove_file(&change.path)
+                    .map_err(|error| format!("remove {}: {error}", change.path.display()))?,
+                _ => {}
+            }
+        }
     }
-    Ok(FileChange {
-        path: path.to_owned(),
-        action: ChangeKind::Removed,
-    })
-}
-
-fn inspect_file(path: &Path, expected: &[u8]) -> Result<(), String> {
-    let current = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    if current != expected {
-        return Err(format!("{} is stale or locally modified", path.display()));
+    if action == SkillAction::Install {
+        let mut bytes = serde_json::to_vec_pretty(&checksums).map_err(|error| error.to_string())?;
+        bytes.push(b'\n');
+        changes.push(install_file(&manifest, &bytes, 0o644, dry_run, tracked)?);
+    } else {
+        if tracked {
+            if !dry_run {
+                fs::remove_file(&manifest)
+                    .map_err(|error| format!("remove {}: {error}", manifest.display()))?;
+            }
+            changes.push(FileChange {
+                path: manifest,
+                action: ChangeKind::Removed,
+            });
+        }
+        if !dry_run {
+            remove_if_empty(&dir.join("agents"))?;
+            remove_if_empty(dir)?;
+        }
     }
-    Ok(())
+    Ok(changes)
 }
 
 fn pretty_json(value: &Value) -> Result<Vec<u8>, String> {

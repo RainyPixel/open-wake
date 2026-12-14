@@ -3,9 +3,7 @@ use open_wake::{
     acknowledge_hook_delivery, arm, cancel, cancel_if_current, deliver_hook_notification,
     handle_stop_hook, inspect_condition, status,
 };
-use std::ffi::CString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
@@ -88,22 +86,6 @@ fn set_record_status(state: &Path, session_id: &str, status: &str) {
     fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
 }
 
-fn make_record_version_one(state: &Path, session_id: &str) {
-    let path = state.join(format!("{session_id}.json"));
-    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    record["version"] = 1.into();
-    record["interval_ms"] = record["poll_every_ms"].clone();
-    if let Some(checkpoint) = record.get("checkpoint_every_ms") {
-        record["check_every_ms"] = checkpoint.clone();
-    }
-    record.as_object_mut().unwrap().remove("poll_every_ms");
-    record
-        .as_object_mut()
-        .unwrap()
-        .remove("checkpoint_every_ms");
-    fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-}
-
 fn force_checkpoint_near_deadline(state: &Path, session_id: &str, remaining_ms: u64) {
     let path = state.join(format!("{session_id}.json"));
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -117,21 +99,6 @@ fn force_checkpoint_near_deadline(state: &Path, session_id: &str, remaining_ms: 
     fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
 }
 
-fn age_file(path: &Path, seconds: i64) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let time = libc::timeval {
-        tv_sec: now - seconds,
-        tv_usec: 0,
-    };
-    let times = [time, time];
-    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
-    let result = unsafe { libc::utimes(path.as_ptr(), times.as_ptr()) };
-    assert_eq!(result, 0);
-}
-
 fn make_hook_owner_stale(state: &Path, session_id: &str, condition_id: &str, attempts: u64) {
     let path = state.join(format!("{session_id}.json"));
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -142,7 +109,12 @@ fn make_hook_owner_stale(state: &Path, session_id: &str, condition_id: &str, att
     let lease_path = state.join(format!(".{session_id}.owner.json"));
     let heartbeat = crate_now_ms().saturating_sub(30_000);
     let lease = serde_json::json!({
-        "version": 1,
+        "version": 2,
+        "phase": "checking",
+        "started_at_ms": 1,
+        "phase_at_ms": 1,
+        "parent_pid": 1,
+        "process_group_id": 1,
         "condition_id": condition_id,
         "owner_id": "interrupted-hook",
         "pid": 999999,
@@ -321,7 +293,12 @@ fn rearming_removes_a_stale_owner_from_the_previous_condition() {
     fs::write(
         &owner_path,
         serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 1,
+            "version": 2,
+        "phase": "checking",
+        "started_at_ms": 1,
+        "phase_at_ms": 1,
+        "parent_pid": 1,
+        "process_group_id": 1,
             "condition_id": original.id,
             "owner_id": "old-owner",
             "pid": 999_999,
@@ -751,11 +728,12 @@ fn deadline_wins_when_a_check_crosses_a_checkpoint_and_the_deadline() {
 }
 
 #[test]
-fn recorded_job_state_wins_when_its_check_crosses_the_deadline() {
+fn recorded_job_failure_wins_when_the_hook_starts_after_the_deadline() {
     let state = TestDir::new();
     let job_root = state.as_ref().join("jobs");
     let spec = open_wake::job::prepare(
         &job_root,
+        state.as_ref(),
         "thread-job-crosses-deadline".to_owned(),
         Some("recorded job".to_owned()),
         state.as_ref().to_owned(),
@@ -764,23 +742,20 @@ fn recorded_job_state_wins_when_its_check_crosses_the_deadline() {
     .unwrap();
     let reference = open_wake::job::reference(&job_root, &spec).unwrap();
     open_wake::job::try_record_spawn_failure(&job_root, &spec.id, "recorded result").unwrap();
-    let mut request = request(
-        state.as_ref(),
-        "thread-job-crosses-deadline",
-        vec!["sh".into(), "-c".into(), "sleep 2; exit 1".into()],
-    );
+    let mut request = request(state.as_ref(), "thread-job-crosses-deadline", vec![]);
     request.timeout = Duration::from_secs(120);
     request.checkpoint_every = Some(Duration::from_secs(60));
     request.job = Some(reference);
+    request.check_timeout = Duration::ZERO;
     arm(state.as_ref(), request).unwrap();
-    force_checkpoint_near_deadline(state.as_ref(), "thread-job-crosses-deadline", 750);
+    force_checkpoint_near_deadline(state.as_ref(), "thread-job-crosses-deadline", 0);
 
     let hook_input = input("thread-job-crosses-deadline");
     let HookResult::Continue(reason) = handle_stop_hook(state.as_ref(), &hook_input).unwrap()
     else {
         panic!("expected a terminal continuation");
     };
-    assert!(reason.contains("condition met"));
+    assert!(reason.contains("outcome unknown"));
     assert!(reason.contains("recorded result"));
     assert!(!reason.contains("deadline reached"));
     assert!(acknowledge_hook_delivery(state.as_ref(), &hook_input).unwrap());
@@ -789,7 +764,7 @@ fn recorded_job_state_wins_when_its_check_crosses_the_deadline() {
             .unwrap()
             .unwrap()
             .status,
-        ConditionStatus::Succeeded
+        ConditionStatus::Failed
     );
 }
 
@@ -830,176 +805,6 @@ fn cancellation_supersedes_a_pending_notification_before_output() {
 }
 
 #[test]
-fn version_one_condition_fields_are_read_as_poll_and_checkpoint_fields() {
-    let state = TestDir::new();
-    let mut version_one = request(state.as_ref(), "thread-v1-state", vec!["true".into()]);
-    version_one.timeout = Duration::from_secs(120);
-    version_one.checkpoint_every = Some(Duration::from_secs(60));
-    let armed = arm(state.as_ref(), version_one).unwrap();
-    make_record_version_one(state.as_ref(), "thread-v1-state");
-
-    let migrated = status(state.as_ref(), "thread-v1-state").unwrap().unwrap();
-    assert_eq!(migrated.id, armed.id);
-    assert_eq!(migrated.poll_every_ms, 50);
-    assert_eq!(migrated.checkpoint_every_ms, Some(60_000));
-}
-
-#[test]
-fn active_version_two_condition_is_migrated_before_delivery() {
-    let state = TestDir::new();
-    arm(
-        state.as_ref(),
-        request(state.as_ref(), "thread-version-two", vec!["true".into()]),
-    )
-    .unwrap();
-    let path = state.as_ref().join("thread-version-two.json");
-    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    record["version"] = 2.into();
-    fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-
-    assert!(matches!(
-        delivered_stop_hook(state.as_ref(), "thread-version-two"),
-        HookResult::Continue(_)
-    ));
-    let migrated = status(state.as_ref(), "thread-version-two")
-        .unwrap()
-        .unwrap();
-    assert_eq!(migrated.version, 3);
-    assert_eq!(migrated.status, ConditionStatus::Succeeded);
-}
-
-#[test]
-fn a_recent_version_one_waiting_record_is_not_stolen_from_a_legacy_hook() {
-    let state = TestDir::new();
-    arm(
-        state.as_ref(),
-        request(state.as_ref(), "thread-legacy-recent", vec!["true".into()]),
-    )
-    .unwrap();
-    make_record_version_one(state.as_ref(), "thread-legacy-recent");
-    set_record_status(state.as_ref(), "thread-legacy-recent", "waiting");
-    let _ = fs::remove_file(state.as_ref().join(".thread-legacy-recent.owner.json"));
-
-    let snapshot = inspect_condition(state.as_ref(), "thread-legacy-recent")
-        .unwrap()
-        .unwrap();
-    assert_eq!(snapshot.watcher.state, WatcherState::LegacyUnknown);
-    assert_eq!(
-        handle_stop_hook(state.as_ref(), &input("thread-legacy-recent")).unwrap(),
-        HookResult::Noop
-    );
-}
-
-#[test]
-fn a_stale_version_one_waiting_record_is_recovered_after_legacy_grace() {
-    let state = TestDir::new();
-    let ready = state.as_ref().join("legacy-ready");
-    arm(
-        state.as_ref(),
-        request(
-            state.as_ref(),
-            "thread-legacy-stale",
-            vec![
-                "sh".into(),
-                "-c".into(),
-                format!("test -e '{}'", ready.display()),
-            ],
-        ),
-    )
-    .unwrap();
-    make_record_version_one(state.as_ref(), "thread-legacy-stale");
-    set_record_status(state.as_ref(), "thread-legacy-stale", "waiting");
-    let condition_path = state.as_ref().join("thread-legacy-stale.json");
-    age_file(&condition_path, 31);
-    let _ = fs::remove_file(state.as_ref().join(".thread-legacy-stale.owner.json"));
-
-    let snapshot = inspect_condition(state.as_ref(), "thread-legacy-stale")
-        .unwrap()
-        .unwrap();
-    assert_eq!(snapshot.watcher.state, WatcherState::Stale);
-    fs::write(&ready, b"").unwrap();
-    let HookResult::Continue(reason) = delivered_stop_hook(state.as_ref(), "thread-legacy-stale")
-    else {
-        panic!("expected stale legacy condition recovery");
-    };
-    assert!(reason.contains("condition met"));
-}
-
-#[test]
-fn a_rapid_legacy_checkpoint_is_migrated_to_the_current_minimum() {
-    let state = TestDir::new();
-    arm(
-        state.as_ref(),
-        request(
-            state.as_ref(),
-            "thread-legacy-checkpoint",
-            vec!["true".into()],
-        ),
-    )
-    .unwrap();
-    make_record_version_one(state.as_ref(), "thread-legacy-checkpoint");
-    let path = state.as_ref().join("thread-legacy-checkpoint.json");
-    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    record["timeout_ms"] = 120_000.into();
-    record["check_every_ms"] = 150_u64.into();
-    record["next_checkpoint_at_ms"] = (record["created_at_ms"].as_u64().unwrap() + 150).into();
-    record["status"] = "waiting".into();
-    fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-    age_file(&path, 31);
-    let _ = fs::remove_file(state.as_ref().join(".thread-legacy-checkpoint.owner.json"));
-
-    let HookResult::Continue(reason) =
-        delivered_stop_hook(state.as_ref(), "thread-legacy-checkpoint")
-    else {
-        panic!("expected legacy checkpoint migration to recover");
-    };
-    assert!(reason.contains("condition met"));
-
-    let migrated = status(state.as_ref(), "thread-legacy-checkpoint")
-        .unwrap()
-        .unwrap();
-    assert_eq!(migrated.version, 3);
-    assert_eq!(migrated.checkpoint_every_ms, Some(60_000));
-    assert!(migrated.next_checkpoint_at_ms.unwrap() > migrated.created_at_ms + 150);
-}
-
-#[test]
-fn a_legacy_checkpoint_after_the_deadline_is_rebased_during_migration() {
-    let state = TestDir::new();
-    let mut request = request(
-        state.as_ref(),
-        "thread-legacy-late-checkpoint",
-        vec!["true".into()],
-    );
-    request.timeout = Duration::from_secs(120);
-    request.checkpoint_every = Some(Duration::from_secs(60));
-    arm(state.as_ref(), request).unwrap();
-    make_record_version_one(state.as_ref(), "thread-legacy-late-checkpoint");
-    let path = state.as_ref().join("thread-legacy-late-checkpoint.json");
-    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let deadline_at_ms =
-        record["created_at_ms"].as_u64().unwrap() + record["timeout_ms"].as_u64().unwrap();
-    record["next_checkpoint_at_ms"] = deadline_at_ms.saturating_add(1).into();
-    fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-
-    let HookResult::Continue(reason) =
-        delivered_stop_hook(state.as_ref(), "thread-legacy-late-checkpoint")
-    else {
-        panic!("expected legacy checkpoint migration to recover");
-    };
-    assert!(reason.contains("condition met"));
-
-    let migrated = status(state.as_ref(), "thread-legacy-late-checkpoint")
-        .unwrap()
-        .unwrap();
-    assert_eq!(migrated.version, 3);
-    assert!(
-        migrated.next_checkpoint_at_ms.unwrap()
-            <= migrated.created_at_ms.saturating_add(migrated.timeout_ms)
-    );
-}
-
-#[test]
 fn unsupported_condition_versions_fail_closed() {
     let state = TestDir::new();
     arm(
@@ -1009,14 +814,19 @@ fn unsupported_condition_versions_fail_closed() {
     .unwrap();
     let path = state.as_ref().join("thread-future-state.json");
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    record["version"] = 4.into();
-    fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-
-    let error = status(state.as_ref(), "thread-future-state").unwrap_err();
-    assert!(
-        error.contains("unsupported condition version"),
-        "unexpected error: {error}"
-    );
+    record
+        .as_object_mut()
+        .unwrap()
+        .remove("consecutive_check_timeouts");
+    for version in [1, 2, 3, 5] {
+        record["version"] = version.into();
+        let bytes = serde_json::to_vec_pretty(&record).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let error = status(state.as_ref(), "thread-future-state").unwrap_err();
+        assert!(error.contains("unsupported condition version"), "{error}");
+        assert!(handle_stop_hook(state.as_ref(), &input("thread-future-state")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -1072,54 +882,11 @@ fn concurrent_arms_create_exactly_one_active_condition() {
 }
 
 #[test]
-fn legacy_cancel_requested_record_is_terminal_and_can_be_normalized() {
-    let state = TestDir::new();
-    arm(
-        state.as_ref(),
-        request(
-            state.as_ref(),
-            "thread-legacy-cancel",
-            vec!["sh".into(), "-c".into(), "exit 1".into()],
-        ),
-    )
-    .unwrap();
-    set_record_status(state.as_ref(), "thread-legacy-cancel", "cancel_requested");
-
-    assert_eq!(
-        status(state.as_ref(), "thread-legacy-cancel")
-            .unwrap()
-            .unwrap()
-            .status,
-        ConditionStatus::CancelRequested
-    );
-    let normalized = cancel(state.as_ref(), "thread-legacy-cancel").unwrap();
-    assert_eq!(normalized.status, ConditionStatus::Cancelled);
-    assert!(normalized.resolved_at_ms.is_some());
-    assert!(
-        arm(
-            state.as_ref(),
-            request(
-                state.as_ref(),
-                "thread-legacy-cancel",
-                vec!["sh".into(), "-c".into(), "exit 1".into()],
-            ),
-        )
-        .is_ok()
-    );
-}
-
-#[test]
 fn only_armed_and_waiting_records_block_rearming() {
     let state = TestDir::new();
-    for (index, status_name) in [
-        "cancel_requested",
-        "succeeded",
-        "timed_out",
-        "failed",
-        "cancelled",
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, status_name) in ["succeeded", "timed_out", "failed", "cancelled"]
+        .into_iter()
+        .enumerate()
     {
         let session = format!("terminal-{index}");
         arm(
@@ -1283,6 +1050,169 @@ fn invalid_predicate_wakes_codex_with_the_error() {
 }
 
 #[test]
+fn predicate_errors_and_signals_fail_without_retrying() {
+    let state = TestDir::new();
+    for (script, code) in [
+        ("exit 2", Some(2)),
+        ("exit 127", Some(127)),
+        ("exit 255", Some(255)),
+        ("kill -TERM $$", None),
+    ] {
+        let session = "thread-broken-check";
+        let req = request(
+            state.as_ref(),
+            session,
+            vec!["sh".into(), "-c".into(), format!("echo details; {script}")],
+        );
+        arm(state.as_ref(), req).unwrap();
+        let HookResult::Continue(reason) = delivered_stop_hook(state.as_ref(), session) else {
+            panic!("expected failed check");
+        };
+        let condition = status(state.as_ref(), session).unwrap().unwrap();
+        assert_eq!(condition.status, ConditionStatus::Failed);
+        assert_eq!(condition.attempts, 1);
+        assert_eq!(condition.last_exit_code, code);
+        assert!(reason.contains("details"));
+        if code.is_none() {
+            assert!(reason.contains("signal 15"));
+        }
+    }
+}
+
+#[test]
+fn three_consecutive_check_timeouts_fail_even_across_a_checkpoint() {
+    let state = TestDir::new();
+    let session = "thread-three-timeouts";
+    let mut req = request(
+        state.as_ref(),
+        session,
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "printf '%08000d' 0; exec sleep 2".into(),
+        ],
+    );
+    req.timeout = Duration::from_secs(120);
+    req.check_timeout = Duration::from_millis(100);
+    req.checkpoint_every = Some(Duration::from_secs(60));
+    arm(state.as_ref(), req).unwrap();
+    common::force_checkpoint_now(state.as_ref(), session);
+    delivered_stop_hook(state.as_ref(), session);
+    let rearmed = status(state.as_ref(), session).unwrap().unwrap();
+    assert_eq!(rearmed.status, ConditionStatus::Armed);
+    assert_eq!(rearmed.consecutive_check_timeouts, 1);
+    let HookResult::Continue(reason) = delivered_stop_hook(state.as_ref(), session) else {
+        panic!("expected timeout failure");
+    };
+    let failed = status(state.as_ref(), session).unwrap().unwrap();
+    assert_eq!(failed.status, ConditionStatus::Failed);
+    assert_eq!(failed.attempts, 3);
+    assert_eq!(failed.consecutive_check_timeouts, 3);
+    assert_eq!(failed.last_exit_code, None);
+    assert!(reason.contains("3 consecutive"));
+}
+
+#[test]
+fn a_pending_check_resets_the_timeout_streak() {
+    let state = TestDir::new();
+    let session = "thread-reset-timeout";
+    let mut req = request(
+        state.as_ref(),
+        session,
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "printf x >> attempts; case $(cat attempts) in xxx) exit 1;; xxxxxx) exit 0;; *) exec sleep 10;; esac".into(),
+        ],
+    );
+    req.timeout = Duration::from_secs(5);
+    req.check_timeout = Duration::from_millis(200);
+    arm(state.as_ref(), req).unwrap();
+    delivered_stop_hook(state.as_ref(), session);
+    let condition = status(state.as_ref(), session).unwrap().unwrap();
+    assert_eq!(condition.status, ConditionStatus::Succeeded);
+    assert_eq!(condition.attempts, 6);
+    assert_eq!(condition.consecutive_check_timeouts, 0);
+}
+
+#[test]
+fn a_late_hook_does_not_launch_a_predicate() {
+    let state = TestDir::new();
+    let session = "thread-expired";
+    let mut req = request(
+        state.as_ref(),
+        session,
+        vec!["touch".into(), "extra".into()],
+    );
+    req.timeout = Duration::from_secs(120);
+    req.checkpoint_every = Some(Duration::from_secs(60));
+    arm(state.as_ref(), req).unwrap();
+    force_checkpoint_near_deadline(state.as_ref(), session, 0);
+    delivered_stop_hook(state.as_ref(), session);
+    let condition = status(state.as_ref(), session).unwrap().unwrap();
+    assert_eq!(condition.status, ConditionStatus::TimedOut);
+    assert_eq!(condition.attempts, 0);
+    assert!(!state.as_ref().join("extra").exists());
+}
+
+#[test]
+fn cancellation_interrupts_long_polls_and_in_flight_predicates_silently() {
+    let state = TestDir::new();
+    for (session, script, phase) in [
+        ("thread-poll", "exit 1", open_wake::HookPhase::Sleeping),
+        (
+            "thread-check",
+            "echo $$ > pid; exec sleep 10",
+            open_wake::HookPhase::Checking,
+        ),
+    ] {
+        let mut req = request(
+            state.as_ref(),
+            session,
+            vec!["sh".into(), "-c".into(), script.into()],
+        );
+        req.timeout = Duration::from_secs(10);
+        req.poll_every = req.timeout;
+        req.check_timeout = req.timeout;
+        arm(state.as_ref(), req).unwrap();
+        let dir = state.as_ref().to_owned();
+        let hook = thread::spawn(move || handle_stop_hook(&dir, &input(session)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let watcher = inspect_condition(state.as_ref(), session)
+                .unwrap()
+                .unwrap()
+                .watcher;
+            if watcher.phase == Some(phase) && watcher.heartbeat_at_ms > watcher.phase_at_ms {
+                assert_eq!(watcher.state, WatcherState::Alive);
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing heartbeat in {phase:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let start = Instant::now();
+        cancel(state.as_ref(), session).unwrap();
+        assert_eq!(hook.join().unwrap(), HookResult::Noop);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let cancelled = status(state.as_ref(), session).unwrap().unwrap();
+        assert_eq!(cancelled.status, ConditionStatus::Cancelled);
+        assert!(cancelled.pending_notification.is_none());
+        if phase == open_wake::HookPhase::Checking {
+            let pid = fs::read_to_string(state.as_ref().join("pid"))
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap();
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+    }
+}
+
+#[test]
 fn check_timeout_kills_the_entire_predicate_process_group() {
     let state = TestDir::new();
     let first_check = state.as_ref().join("first-check");
@@ -1334,4 +1264,79 @@ fn check_timeout_kills_the_entire_predicate_process_group() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn the_whole_message_is_bounded_and_keeps_signal_and_utf8_tail() {
+    let dir = TestDir::new();
+    let script = "printf '%08000d' 0; printf '🪵fin'; kill -TERM $$";
+    let mut req = request(
+        dir.as_ref(),
+        "bounded",
+        vec![
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+            "private-argument".into(),
+        ],
+    );
+    req.label = Some("🪵".repeat(5000));
+    arm(dir.as_ref(), req).unwrap();
+    let HookResult::Continue(reason) = delivered_stop_hook(dir.as_ref(), "bounded") else {
+        panic!()
+    };
+    assert!(reason.len() <= 4096);
+    assert!(reason.contains("signal 15"));
+    assert!(reason.contains("🪵fin"));
+    assert!(!reason.contains("private-argument"));
+    assert!(!reason.contains("printf"));
+}
+
+#[test]
+fn missing_json_status_is_null_and_inaccessible_runtime_is_not_redirected() {
+    let dir = TestDir::new();
+    let broken = dir.as_ref().join("not-a-directory");
+    fs::write(&broken, "file").unwrap();
+    let invoke = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_open-wake"))
+            .env_remove("OPEN_WAKE_STATE_DIR")
+            .env("XDG_RUNTIME_DIR", &broken)
+            .env("CODEX_THREAD_ID", "missing")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let status = invoke(&["status", "--json"]);
+    assert!(status.status.success());
+    assert_eq!(status.stdout, b"null\n");
+    let arm = invoke(&["arm", "--", "true"]);
+    assert!(!arm.status.success());
+    assert!(String::from_utf8_lossy(&arm.stderr).contains("Use native waiting"));
+}
+
+#[test]
+fn arm_json_returns_registration_without_command_arguments() {
+    let dir = TestDir::new();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_open-wake"))
+        .env("OPEN_WAKE_STATE_DIR", dir.as_ref())
+        .env("CODEX_THREAD_ID", "receipt")
+        .args([
+            "arm",
+            "--json",
+            "--timeout",
+            "3m",
+            "--",
+            "echo",
+            "private-argument",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(!receipt.to_string().contains("private-argument"));
+    assert_eq!(
+        receipt["condition_id"],
+        status(dir.as_ref(), "receipt").unwrap().unwrap().id
+    );
+    assert_eq!(receipt["timeout_ms"], 180_000);
 }

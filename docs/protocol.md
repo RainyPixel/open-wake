@@ -1,5 +1,8 @@
 # Protocol and invariants
 
+This describes the installed Stop hook. The [App Server experiment](app-server.md)
+runs separately and does not change this protocol.
+
 ## Wake lifecycle
 
 `arm` writes one versioned condition record keyed by `CODEX_THREAD_ID` and
@@ -8,14 +11,14 @@ event from stdin. If the session has no active condition, it returns `{}` and
 does not affect Codex.
 
 For an active condition, the hook transitions it from `armed` to `waiting` and
-acquires a private hook-owner lease. It runs the predicate until one terminal
-state or a configured checkpoint is reached:
+acquires a private hook-owner lease. It checks the external predicate or reads the attached job snapshot until
+a terminal state or a configured checkpoint is reached.
 
 | State | Meaning | Codex continuation |
 | --- | --- | --- |
-| `succeeded` | Predicate exited `0` before its deadline | Yes |
+| `succeeded` | Predicate ready or job exit code or signal recorded | Yes |
 | `timed_out` | Overall condition deadline elapsed | Yes |
-| `failed` | Predicate could not be started or observed | Yes |
+| `failed` | Check failed or job outcome unknown | Yes |
 | `cancelled` | User requested cancellation | No |
 
 A recurring checkpoint produces a continuation but is not terminal. The
@@ -39,32 +42,36 @@ later Stop invocation may acquire the stale lease and continue the same
 condition without resetting its ID, attempts, deadline, or checkpoint count.
 An explicit operator `turn_aborted` is an expected source of this recovery
 path, not a predicate or open-wake failure.
-Until a legacy version-1 record can be classified safely, a recent record
-without a lease is treated as ownership-unknown.
+A missing lease allows takeover. Invalid or unsupported lease data stops
+takeover and is reported as an error by `doctor`.
 
-`cancel` transitions an active condition directly to terminal `cancelled`. It
-does not depend on another Stop event, so the same session can be re-armed even
-when Codex never invoked the hook. Records written by older versions with the
-transitional `cancel_requested` status are treated as terminal and normalized
-to `cancelled` by an idempotent `cancel`.
+`cancel` is idempotent on a cancelled wait. It releases the session immediately
+without requiring another Stop. The hook checks ownership during long sleeps
+and in-flight predicates at roughly one-second intervals. A cancelled wait
+cannot commit a notification. Ending a wait leaves supervised work alone.
 
 The continuation is the standard Stop-hook response:
 
 ```json
 {
   "decision": "block",
-  "reason": "open-wake: condition met ... Continue the task now."
+  "reason": "open-wake: condition met after 2s (3 checks). Last exit code: 0."
 }
 ```
 
-The `block` decision prevents the current stop and creates one new agent turn.
+The [Codex Stop contract](https://learn.chatgpt.com/docs/hooks) lets a hook
+request continuation of the current turn using `block` and a reason.
 Before that response is emitted, the result is stored as a pending notification
 without making the condition terminal. A successful stdout write and flush is
-the delivery acknowledgement that commits `succeeded`, `timed_out`, `failed`,
+the local acknowledgement that commits `succeeded`, `timed_out`, `failed`,
 or the checkpoint's return to `armed`. If the hook dies before delivery, a
 later Stop invocation returns the same pending notification without running the
 predicate again. A delivered terminal record is inactive, so a later `Stop`
 event returns `{}` rather than creating another continuation.
+
+A successful flush only confirms a local write. Codex can still stop before
+the model sees the result. Conversely, an interruption after the flush but
+before the state commit can cause the next hook to repeat the notification.
 
 ## Ownership
 
@@ -79,33 +86,51 @@ recovery hook cannot remove or overwrite each other's temporary output. A
 delivery acknowledgement additionally has to match the lease's hook PID and
 Codex turn ID, so an obsolete turn cannot commit a recovered notification.
 
-New condition records are version 3 and use `poll_every_ms`,
-`checkpoint_every_ms`, and an optional two-phase `pending_notification`. The
-reader also accepts version-1 `interval_ms`/`check_every_ms` records and
-version-2 records without pending delivery so an already active condition
-remains observable after an upgrade. On takeover, a version-1 checkpoint below
-one minute is raised to one minute, or removed when the remaining overall
-timeout cannot accommodate it; a stored checkpoint after the deadline is
-rebased into the remaining interval. New writes do not preserve the old field
-names. A binary older than this state format cannot read version-3 records, so
-downgrade after a v3 write requires discarding or manually migrating that
-ephemeral condition.
+Only version 4 conditions and version 2 owner leases are supported. Each
+condition contains either a predicate command or a job reference. Its
+pending notification preserves the observed evidence through redelivery.
+The counter of consecutive predicate timeouts survives checkpoints.
 
-For `run`, a persistent job directory contains `job.json`, a heartbeat,
-`output.log`, and eventually an atomic `result.json`. The result records the
-exact exit code or Unix signal. A recent heartbeat proves only that the
-supervisor is observing the child; a stale heartbeat does not prove the child
-stopped. `doctor` therefore reports stale jobs without killing or deleting
-anything. The launcher reports success only after seeing the first heartbeat
-or a terminal result from the supervisor.
+A version 2 `job.json` contains the canonical state directory and log path.
+The supervisor publishes a heartbeat, `output.log` and an atomic version 1
+`result.json`. The launcher acknowledges the first heartbeat or terminal
+result. It holds the job directory lock from before supervisor launch until
+it accepts startup or stops the unconfirmed supervisor. The supervisor
+publishes the first heartbeat before crossing this lock to start the child.
+A launch report confirms supervision only. After spawn, a failed PID update
+or heartbeat refresh cannot end the supervisor's wait for the child.
+Refreshes continue at the normal interval. A confirmed exit code or signal
+wins over a stale heartbeat, even on a late Stop. A failed supervisor, unreadable job state or heartbeat older
+than five seconds produces `failed` with `job_outcome: "unknown"`. This does
+not establish whether the child stopped. A deadline reached while the job
+is still pending gives `timed_out`. No observation starts a new job.
+
+## History and collection
+
+`run` registers its wait before starting the supervisor. A new `attach`
+requires confirmed startup, the original private state directory and a free
+session. An existing active wait for the same job keeps its deadline. Known
+terminal results can be read without acquiring a new wait. Different sessions
+may observe the same job.
+
+A lock on the canonical job root serializes registration with `gc`. When
+both locks are needed, acquire the history lock before the session lock.
+Collection selects complete records with a known exit code or signal older
+than the requested age. It then reads the matching state directory to exclude
+every active wait, including pending delivery. Unreadable conditions stop
+collection before deletion. Unexpected directory entries, links, incomplete
+jobs and unsupported job formats are skipped. Dry runs use the same checks.
+Byte totals count file lengths. A sweep is not a transaction across jobs.
+
+## Installation
 
 Setup owns exactly one command handler identified by the status message
 `open-wake: waiting for armed condition`. It may replace or remove that handler
 but preserves other hook events, groups, handlers, and top-level JSON fields.
 
-The embedded skill is installed under the reserved `open-wake` directory.
-Setup updates its two known files. Uninstall deletes a known file only when its
-bytes still match the embedded version.
+The skill installer records checksums of the two known files in
+`.open-wake.json` to detect local edits. These checksums carry no trust
+decision. Setup and uninstall preserve modified or unrecognized files.
 
 ## Timing
 
@@ -123,7 +148,9 @@ shorter than the timeout; values below five minutes produce a warning.
   lease is recoverable by the next Stop invocation.
 - A prepared continuation remains pending until its JSON response is written
   and flushed. Stale takeover retries pending evidence without another check.
-- Predicate exit statuses other than `0` mean "not ready" and are retried.
+- Predicate exit `0` means ready and `1` means pending. Other exit codes and
+  signals fail the wait. Three consecutive check timeouts also fail it.
+  A completed check resets the streak.
 - Failure to start or observe a predicate wakes Codex with `failed` evidence.
 - Failure to acknowledge a `run` supervisor cancels its newly armed condition
   by generation ID and retains the failed job record for inspection. A stale
@@ -134,22 +161,23 @@ shorter than the timeout; values below five minutes produce a warning.
   any predicate result observed at or after the deadline becomes `timed_out`,
   even when a checkpoint also became due during that check.
 - Cancellation releases the session immediately without waking another agent
-  turn. A predicate already in flight may finish before its hook process exits,
-  but its result cannot overwrite the cancellation or a replacement condition.
+  turn. An in-flight predicate group is stopped on the next ownership check.
+  Its result cannot overwrite the cancellation or a replacement condition.
 - Cancellation stops notifications, not the supervised command.
 - Callers must inspect an attached job before launching another supervised
   command after cancellation.
 - Replacing the inactive condition record causes the older hook invocation to
   stop without acting on the new record.
 - Predicate stdout and stderr share one private file; only the last 4 KiB can be
-  copied into the continuation.
+  read. The entire continuation, including the header, is limited to 4 KiB
+  of UTF-8. Its generated text omits command arguments and log paths.
 - An active predicate is watched by a process in a separate group. Death of the
   hook process alone closes its private control pipe, causing a surviving guard
   to kill the predicate group instead of leaking it. A host-wide process-tree
   or cgroup kill can also terminate the guard and is outside this fallback.
 - If the Codex host kills a hook before any notification is prepared, only a
-  later Stop invocation can recover the wait; the adapter has no supported API
-  for starting a model turn after Codex has completed the original turn.
+  later Stop invocation can recover the wait. The installed hook cannot start
+  a new turn after Codex has completed the original one.
 - Supervised command stdout and stderr share a persistent, unrestricted disk
   log. `logs` returns only its absolute path so callers can use native bounded
   readers and search tools.

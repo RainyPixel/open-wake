@@ -3,17 +3,18 @@
 [![CI](https://github.com/RainyPixel/open-wake/actions/workflows/ci.yml/badge.svg)](https://github.com/RainyPixel/open-wake/actions/workflows/ci.yml)
 [![Release](https://github.com/RainyPixel/open-wake/actions/workflows/release-please.yml/badge.svg)](https://github.com/RainyPixel/open-wake/releases)
 
-`open-wake` lets a Codex CLI turn stop while local work continues. It can run a
-small local command under a detached supervisor or observe an existing durable
-condition. Codex resumes when the work finishes, reaches its deadline, or hits
-an optional progress checkpoint.
+`open-wake` lets Codex CLI wait for local work between model requests. It can
+run a command under a detached supervisor or observe an existing durable
+condition. Codex resumes when the work finishes, reaches its deadline, or
+hits an optional progress checkpoint.
 
 It uses the Codex `Stop` hook instead of terminal input injection. The wake-up
 path is therefore the same in a plain terminal, zellij, tmux, or another
 terminal multiplexer.
 
-Codex CLI is the only implemented agent adapter today. Planned integrations
-and their acceptance criteria are tracked in [ROADMAP.md](ROADMAP.md).
+Codex CLI is the only supported agent. The [roadmap](ROADMAP.md) separates
+planned changes from the [App Server experiment](docs/app-server.md). The
+experiment is isolated from the installed hook.
 
 ## Why
 
@@ -22,15 +23,16 @@ status output. `open-wake` moves that wait into a local hook process:
 
 1. The agent starts a local job with `open-wake run`, or arms a cheap predicate
    for work owned by an external supervisor.
-2. The agent ends its turn.
+2. The agent finishes its response.
 3. Codex invokes the synchronous `Stop` hook.
 4. `open-wake` checks local state until it is terminal, reaches a checkpoint,
    or times out.
 5. The hook asks Codex to continue the same task with bounded evidence.
 
-No model request is made while the hook is waiting. Model-visible predicate
-output is bounded to 4 KiB. Supervised job logs stay on disk and are never
-copied wholesale into the conversation.
+The hook polls locally. Each continuation is bounded to 4 KiB including
+the outcome, label and evidence. Command arguments and full logs stay out
+of the generated prompt. See the [live comparison](docs/app-server.md#live-stop-and-native-waits)
+for observed token usage and the limits of these measurements.
 
 ## Requirements
 
@@ -40,35 +42,40 @@ copied wholesale into the conversation.
 
 ## Install
 
-One-shot install and user setup:
+Use the same [installer](install.sh) for installation and upgrades on
+Linux or macOS, x86-64 or ARM64. It requires an authenticated GitHub CLI
+with `gh attestation verify` support for source refs and digests, `tar`,
+and either `shasum` or `sha256sum`. Review the script before running it.
+
+The installer verifies the provenance of both the archive and `SHA256SUMS`
+against the release workflow on `main` and the commit behind the tag.
+It checks the archive digest and binary version before atomically replacing
+the executable. With a scope, it previews setup before replacement and
+applies setup afterwards. A later configuration error may require rerunning
+setup. The binary and configuration are separate writes.
+
+For signed releases, run the reviewed installer from the checkout.
+Omit `--version` to resolve the latest release once. If you have an older
+installation, [prepare for the upgrade](#upgrading-existing-installations)
+first.
 
 ```console
-curl --proto '=https' --tlsv1.2 -LsSf \
-  https://raw.githubusercontent.com/RainyPixel/open-wake/main/install.sh \
-  | sh -s -- --scope user
+sh ./install.sh --scope user
 ```
 
-Use `--scope project` instead to install the repository-local hook and skill.
-The script downloads the native GitHub Release archive, verifies it against the
-release `SHA256SUMS`, and atomically installs to `~/.local/bin`. Review
-[`install.sh`](install.sh) before piping it to a shell. Pin a release when
-reproducibility matters:
-
-<!-- x-release-please-start-version -->
-```console
-curl --proto '=https' --tlsv1.2 -LsSf \
-  https://raw.githubusercontent.com/RainyPixel/open-wake/v0.4.2/install.sh \
-  | sh -s -- --version v0.4.2 --scope user
-```
-<!-- x-release-please-end -->
-
-From a checkout:
+The installer rejects unsigned archives, including v0.4.2. To build this
+checkout from source, use Rust 1.88 or later.
 
 ```console
 cargo install --path . --locked
 ```
 
-Choose exactly one setup scope:
+<!-- x-release-please-start-version -->
+The version of this checkout is `v0.4.2`. To pin a signed release, supply
+its tag with `--version`.
+<!-- x-release-please-end -->
+
+If you built from source or installed without a scope, choose one setup scope.
 
 ```console
 # Writes the project hook/skill and enables that hook in the user Codex config.
@@ -78,8 +85,7 @@ open-wake setup --scope project
 open-wake setup --scope user
 ```
 
-`global` is accepted as an alias for `user`. Project setup uses
-`open-wake hook`, so every contributor using the checked-in hook must have the
+Project setup uses `open-wake hook`, so every contributor using the checked-in hook must have the
 binary on `PATH`. User setup records the current executable's absolute path.
 
 Setup merges its `Stop` entry with existing hooks and is idempotent. It enables
@@ -93,25 +99,25 @@ Restart Codex after setup. Open `/hooks`, verify that the hook is enabled,
 review the exact command, and trust the installed definition if Codex requests
 review. Setup never grants trust silently.
 
-## Updates
+## Upgrading existing installations
 
-```console
-open-wake update --check
-open-wake update
-open-wake update --yes
-```
+This checkout requires version 4 conditions, version 2 hook leases and
+version 2 job specifications. There is no automatic migration.
 
-`update` queries the latest GitHub Release, selects the current OS/architecture
-asset, verifies its SHA-256 entry, checks the downloaded binary version, and
-atomically replaces the current executable. Interactive confirmation is the
-default; `--yes` is intended for explicit automation. Development binaries
-inside `target/debug` or `target/release` are never self-updated.
+When upgrading from v0.4.2 or earlier, finish all waits and stop the old
+hooks first. Archive the old private condition directory outside its active
+path, or configure a fresh private `OPEN_WAKE_STATE_DIR` for both the CLI and
+the hook. Check the directory with `doctor`. Even a completed old condition
+can block `arm` and `Stop` in its thread and prevent `gc` across threads.
 
-`doctor` also reports a newer release as a warning and caches a successful
-release lookup for 24 hours. Explicit `open-wake update --check` calls always
-query GitHub. Set
-`OPEN_WAKE_NO_UPDATE_CHECK=1` for a fully offline doctor run. There is no
-background daemon, telemetry, or automatic update installation.
+Keep the job history and logs separately. Old jobs are reported as
+unavailable and excluded from garbage collection.
+
+Setup records checksums of the two installed skill files. Local changes
+and unrecognized files are preserved. Setup and uninstall report
+`retained_modified` and exit nonzero when review is needed. If an earlier
+installation has a different skill without a receipt, review it and move
+it aside before upgrading. No trust decision is granted by setup.
 
 ## Doctor
 
@@ -121,43 +127,14 @@ open-wake doctor --scope project
 open-wake doctor --scope user --json
 ```
 
-Without `--scope`, doctor checks every detected `open-wake` installation. It
-verifies:
+Doctor works offline. It checks installation, hook configuration and saved
+trust, the embedded skill, directory access, the current wait and its attached
+job. It exercises the handler in isolation. A saved trust decision can become
+stale. Only an observed Stop event confirms host invocation.
 
-- the current executable;
-- Codex CLI and its hooks feature;
-- the selected writable condition and supervised-job directories;
-- an isolated `arm → hook handler → continuation` protocol smoke test;
-- current-session condition and hook-lease liveness, including missed
-  Stop-hook evidence and interrupted waiters;
-- supervised-job heartbeats, including stale supervisors that may have left a
-  child process running;
-- the latest published GitHub release, unless offline checks are disabled;
-- the selected hook command, timeout, and ownership marker;
-- whether the exact managed hook is enabled in Codex state;
-- whether Codex has a saved trust decision for the managed hook;
-- the installed skill bytes;
-- whether `open-wake` is on `PATH` for project scope.
-
-Doctor never repairs configuration, kills processes, or deletes job records.
-Failed checks exit non-zero and include an actionable fix. A stale job is
-a warning with its ID and log path because heartbeat loss is not proof that the
-child stopped. Doctor warns about hook trust only when no saved trust decision
-is present; setup deliberately leaves security review to interactive `/hooks`.
-A saved decision can become stale if the hook definition changes, so it is not
-proof that the current Codex host will invoke the hook. The isolated protocol
-smoke test proves the handler but cannot prove host invocation. Arm a condition
-to observe that path. Doctor reports an expired active condition with zero
-attempts as a failure and evidence that the hook was not invoked. The same
-diagnostic survives an upgrade from a legacy
-`cancel_requested` record until `open-wake cancel` normalizes it. For supervised
-jobs, a terminal or stale job paired with an armed zero-attempt condition is
-reported immediately rather than waiting for the condition deadline. An
-unavailable attached job is a failure because its command outcome cannot be
-inferred safely. A `waiting` condition with a stale hook lease is a warning
-before its deadline and a failure after it: finish the current turn so the next
-Stop invocation can recover the same condition, or cancel only when abandoning
-its notifications.
+An expired registration with zero attempts indicates a missed hook. A stale
+watcher can be recovered on the next Stop. For an invalid lease, inspect the
+owner and pending result first. Use `jobs` to inspect the full history.
 
 ## Polling and checkpoints
 
@@ -165,7 +142,7 @@ The public API deliberately separates two different intervals:
 
 - `arm --poll-every` invokes a local read-only predicate. It never creates a
   model request.
-- `run` and `arm --checkpoint-every` create a model-visible progress turn.
+- `--checkpoint-every` on `run`, `arm` and `attach` requests a model-visible progress update.
   Omit it when only terminal completion or timeout matters.
 
 Checkpoints must be at least one minute and shorter than the overall timeout;
@@ -180,13 +157,30 @@ is an implementation detail.
 
 ## Run a local job
 
-For a small local Unix build, test, or script, use `run`:
+Choose the execution path **before** starting the command. Both `arm` and
+`run` need a reviewed Stop hook with compatible permissions and access to
+the [same condition state](docs/app-server.md#wait-visibility).
+
+| Environment | Recommended action |
+| --- | --- |
+| Local work in Linux `workspace-write`, or uncertain process lifetime | Use native Codex execution. If the tool yields a session ID, retain it and collect the result with a long wait. |
+| A job already owned by CI, a service or another durable system | Use [`arm`](#observe-externally-supervised-work) against that job's terminal state. |
+| A Unix host where detached processes survive tool exit | Use `run` for a small local command when a hook continuation is useful. |
+
+In the [Linux lifetime experiment](docs/app-server.md#process-lifetime),
+returning from the launching shell terminated the detached supervisor and
+its child despite a successful startup report. A native session survived
+the end of the turn, but explicit terminal cleanup stopped it. A native
+session ID alone does not schedule a wake. If the outcome is uncertain,
+check the job owner before starting another copy.
+
+On a host that supports detached work, launch the command and arm the wait
+together.
 
 ```console
 open-wake run \
   --label "release build" \
   --timeout 1h \
-  --checkpoint-every 15m \
   -- cargo build --release
 ```
 
@@ -214,14 +208,42 @@ and disables future wake-ups. It deliberately does not terminate the command.
 Inspect the attached job before using `run` again so a cancelled job still in
 progress is not duplicated accidentally.
 
-A zero or non-zero command exit is terminal: both wake Codex, and the exact
-exit code or Unix signal is recorded. A condition deadline also wakes Codex but
-does not kill a still-running job.
+A completed command wakes Codex with its exit code or signal. The wait
+status describes observation. A nonzero job exit can have a successful wait.
+In `status --json`, inspect `job_outcome` for the recorded exit code, signal
+or `"unknown"`. The current `job_status` may change after a timeout.
+Missing job state or a stale supervisor warrants checking the job owner
+before another launch. Cancellation and timeout leave the job running.
+
+## Recover a job and manage logs
+
+```console
+open-wake jobs --active
+open-wake jobs --json
+open-wake attach JOB_ID --timeout 1h
+open-wake gc --older-than 30d --dry-run
+open-wake gc --older-than 30d
+```
+
+`attach` observes an existing job without restarting it. It returns a known
+result immediately. For a live job, use its original state directory. A
+second attachment in the same session preserves the first deadline. A
+different active wait blocks a new registration. Wait for startup confirmation
+before attaching. A lost supervisor or failed launch gives an unknown outcome
+and a nonzero CLI exit. Inspect the owner before deciding what to do next.
+
+The first GC command previews eligible IDs, counts and bytes. The second
+**deletes the selected records and their logs**. Each run evaluates eligibility
+anew using time since completion. Active waits, other state directories,
+unconfirmed outcomes, incomplete records and unexpected files are excluded.
+Unreadable condition state stops collection. No automatic cleanup runs.
 
 ## Observe externally supervised work
 
-The predicate must be fast, read-only, and idempotent. Exit `0` means ready; any
-other exit status means not ready yet.
+Use a fast, read-only, idempotent predicate. Exit `0` reports a terminal
+outcome, including a failed external job. Print that outcome. Exit `1` means
+pending. Exit `2` or higher, a signal, a launch error or three consecutive
+check timeouts fail the wait. A normal check resets the timeout count.
 
 ```console
 open-wake arm \
@@ -229,10 +251,10 @@ open-wake arm \
   --timeout 1h \
   --poll-every 10s \
   --check-timeout 5s \
-  --checkpoint-every 15m \
   -- sh -c 'test -f target/release/my-app'
 ```
 
+Use `arm --json` for a registration receipt without the predicate arguments.
 After `arm` succeeds, the agent should tell the user what it registered and end
 the turn immediately. It must not poll `status` in that turn.
 
@@ -243,11 +265,10 @@ open-wake status
 open-wake status --json
 open-wake logs
 open-wake cancel
-open-wake update --check
 open-wake uninstall --scope project
 ```
 
-`status` always reports the condition and watcher-lease health when its record
+An empty `status --json` returns `null`. Otherwise `status` reports the condition and watcher-lease health when its record
 is readable. If an attached job record is missing or corrupt, JSON output
 includes `job_error` instead of hiding the condition behind a command failure.
 For a live or interrupted hook, `watcher` also reports the Codex turn ID, hook
@@ -255,11 +276,16 @@ phase, phase/check timestamps, parent PID, and process group. A stale watcher in
 phase `checking` means the hook disappeared while a predicate was in flight;
 phase `delivering` means a continuation had already been durably prepared.
 
-One condition can be active per Codex session. Ephemeral condition state uses
-`$XDG_RUNTIME_DIR/open-wake` when that location is writable. In a restricted
-agent sandbox it falls back to `/tmp/open-wake-$USER`. Override it with
-`OPEN_WAKE_STATE_DIR` or `--state-dir`; explicit overrides are strict and never
-fall back silently. State transitions use a per-session process lock, a
+One condition can be active per Codex session. Both sides must select
+the same private directory. The order is `--state-dir`, `OPEN_WAKE_STATE_DIR`,
+then `$XDG_RUNTIME_DIR/open-wake`. Only when the runtime variable is absent
+or empty is `/tmp/open-wake-$USER` used. An inaccessible configured runtime
+directory fails registration. A tool-only override cannot change the hook.
+Compare the `condition_state` directory in `doctor` in both environments.
+Use native waiting if permissions differ. Never let a more privileged hook
+execute predicates supplied through sandbox-writable state.
+
+State transitions use a per-session process lock, a
 condition generation ID, and a hook-owner lease with a heartbeat. Only one
 fresh hook lease may drive a generation; if Codex interrupts that hook, the
 next Stop invocation can recover the same `waiting` condition after its lease
@@ -268,15 +294,14 @@ share predicate output with a replacement condition. Continuations use a
 two-phase delivery record: success, timeout, failure, and checkpoint evidence
 remain pending until the hook response has been written and flushed to Codex.
 If the hook disappears first, the next Stop invocation retries the same bounded
-continuation without rerunning the predicate. Legacy `cancel_requested` records
-are terminal and an idempotent `cancel` normalizes them to `cancelled`.
+continuation without rerunning the predicate.
 
 Supervised job records and full logs persist under
 `$XDG_STATE_HOME/open-wake/jobs` or `~/.local/state/open-wake/jobs` when the
 selected location is writable. Otherwise they fall back to
 `/var/tmp/open-wake-$USER/jobs`, keeping potentially large logs out of `/tmp`.
 Override that location with `OPEN_WAKE_JOB_DIR` or `--job-dir`; explicit
-overrides are strict. Records are not removed automatically.
+overrides are strict. Only explicit `gc` removes completed records.
 
 ## Choosing the execution authority
 
@@ -296,12 +321,11 @@ process group also kills the active predicate group if the hook process alone
 terminates abruptly and the guard remains alive. Host-wide process-tree or
 cgroup termination is outside this fallback's control.
 
-Codex owns the synchronous Stop-hook process and the only supported way to
-start another model turn. If Codex terminates that process while it is still
-checking, `open-wake` can retain diagnostics, reap the predicate, and recover
-on a later Stop invocation, but it cannot manufacture a continuation after the
-host has already completed the turn. This host lifecycle boundary is distinct
-from recoverable pre-delivery interruption after a result has been prepared.
+Open Wake currently relies on the synchronous Stop hook to request a
+continuation. If Codex terminates the hook during a check, `open-wake` can
+retain diagnostics, reap the predicate, and recover on a later Stop invocation.
+The hook cannot restart a completed turn. A successful response write confirms
+local delivery only. See the [failure boundaries](docs/protocol.md#wake-lifecycle).
 
 Condition and job directories are private (`0700`) and their records/logs are
 `0600`. The on-disk job log is complete and currently has no automatic size
@@ -321,6 +345,7 @@ The protocol and ownership invariants are documented in
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
+sh tests/installer.sh
 cog check --from-latest-tag
 lefthook validate
 ```

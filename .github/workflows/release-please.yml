@@ -65,54 +65,10 @@ jobs:
     if: needs.release-please.outputs.release_created == 'true'
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.release-please.outputs.release_sha }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: Validate release version
-        env:
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
-        shell: bash
-        run: |
-          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
-          test "v$version" = "$RELEASE_TAG"
-      - name: Test
-        run: cargo test --locked
-      - name: Build release binary
-        run: cargo build --release --locked --target "${{ matrix.target }}"
-      - name: Package
-        shell: bash
-        run: |
-          asset="open-wake-${{ matrix.target }}.tar.gz"
-          mkdir staging
-          cp "target/${{ matrix.target }}/release/open-wake" staging/open-wake
-          cp README.md LICENSE staging/
-          chmod 0755 staging/open-wake
-          tar -C staging -czf "$asset" open-wake README.md LICENSE
-          shasum -a 256 "$asset" >"$asset.sha256"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: open-wake-${{ matrix.target }}
-          path: |
-            open-wake-${{ matrix.target }}.tar.gz
-            open-wake-${{ matrix.target }}.tar.gz.sha256
-          if-no-files-found: error
+    uses: ./.github/workflows/package.yml
+    with:
+      release_sha: ${{ needs.release-please.outputs.release_sha }}
+      release_tag: ${{ needs.release-please.outputs.tag_name }}
 
   publish:
     needs:
@@ -122,20 +78,76 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - name: Build checksum manifest
+      - name: Check release source and archive checksums
+        env:
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+        working-directory: dist
         run: |
-          cat dist/*.sha256 | sort --key=2 >dist/SHA256SUMS
-          rm dist/*.sha256
-      - name: Upload assets and publish draft
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$RELEASE_SHA"
+          cat ./*.sha256 | sort --key=2 >SHA256SUMS
+          test "$(wc -l <SHA256SUMS)" -eq 4
+          sha256sum --strict -c SHA256SUMS
+      - name: Sign release provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          create-storage-record: false
+      - name: Verify provenance and publish the verified draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
+          for artifact in dist/*.tar.gz dist/SHA256SUMS; do
+            gh attestation verify "$artifact" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/release-please.yml" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+          done
           gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
+          gh release download "$RELEASE_TAG" --dir readback
+          cmp dist/SHA256SUMS readback/SHA256SUMS
+          (cd readback && sha256sum --strict -c SHA256SUMS)
           gh release edit "$RELEASE_TAG" --draft=false --latest
+
+  verify-install:
+    needs: [release-please, publish]
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the published installer and signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+        shell: bash
+        run: |
+          export HOME="$RUNNER_TEMP/installed"
+          export CODEX_HOME="$HOME/.codex"
+          export PATH="$HOME/.local/bin:$PATH"
+          sh install.sh --version "$RELEASE_TAG" --scope user
+          test "$(open-wake --version)" = "open-wake ${RELEASE_TAG#v}"
+          test -f "$CODEX_HOME/hooks.json"
+          mv "$HOME/.local/bin/open-wake" "$HOME/first-install"
+          printf 'old binary\n' >"$HOME/.local/bin/open-wake"
+          sh install.sh --version "$RELEASE_TAG" --scope user
+          cmp "$HOME/first-install" "$HOME/.local/bin/open-wake"
+          open-wake uninstall --scope user
+          test ! -f "$CODEX_HOME/hooks.json"

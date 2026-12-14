@@ -3,23 +3,22 @@ use serde_json::{Value, json};
 use std::env;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod doctor;
+pub mod history;
 pub mod job;
 pub mod setup;
 pub(crate) mod state;
-pub mod update;
 
 pub const HOOK_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const MAX_CONDITION_TIMEOUT: Duration = Duration::from_secs(HOOK_TIMEOUT_SECONDS - 60);
@@ -28,14 +27,13 @@ const MIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MIN_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 const HOOK_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const HOOK_LEASE_STALE_AFTER: Duration = Duration::from_secs(5);
-const LEGACY_HOOK_GRACE_MARGIN: Duration = Duration::from_secs(5);
+const CONDITION_VERSION: u8 = 4;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobReference {
     pub id: String,
     pub root: PathBuf,
-    pub log_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,10 +41,6 @@ pub struct JobReference {
 pub enum ConditionStatus {
     Armed,
     Waiting,
-    // Kept for source and record compatibility. New code never writes this
-    // transitional state; it is terminal and `cancel` normalizes it.
-    #[doc(hidden)]
-    CancelRequested,
     Succeeded,
     TimedOut,
     Failed,
@@ -81,17 +75,13 @@ pub struct Condition {
     pub session_id: String,
     pub label: Option<String>,
     pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     pub created_at_ms: u64,
     pub timeout_ms: u64,
-    #[serde(default, alias = "interval_ms")]
     pub poll_every_ms: u64,
     pub check_timeout_ms: u64,
-    #[serde(
-        default,
-        alias = "check_every_ms",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_every_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_checkpoint_at_ms: Option<u64>,
@@ -99,9 +89,14 @@ pub struct Condition {
     pub checkpoints: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_outcome: Option<job::JobOutcome>,
     pub status: ConditionStatus,
     pub attempts: u64,
+    pub consecutive_check_timeouts: u8,
     pub last_exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_signal: Option<i32>,
     pub last_output: String,
     pub resolved_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,7 +155,7 @@ struct HookLease {
 pub enum WatcherState {
     Alive,
     Stale,
-    LegacyUnknown,
+    Invalid,
     Armed,
     Inactive,
 }
@@ -254,9 +249,8 @@ pub enum DeliveryStatus {
 
 #[derive(Debug)]
 struct CheckResult {
-    exit_code: Option<i32>,
+    status: Option<ExitStatus>,
     output: String,
-    timed_out: bool,
 }
 
 struct PredicateProcessGuard {
@@ -327,17 +321,12 @@ pub fn default_state_dir() -> PathBuf {
     if let Some(path) = env::var_os("OPEN_WAKE_STATE_DIR") {
         return PathBuf::from(path);
     }
-    let preferred = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .map(|path| path.join("open-wake"));
-    let fallback = PathBuf::from("/tmp").join(format!("open-wake-{}", current_user_name()));
-    choose_writable_directory(preferred, fallback)
-}
-
-fn choose_writable_directory(preferred: Option<PathBuf>, fallback: PathBuf) -> PathBuf {
-    preferred
-        .filter(|path| directory_can_be_created(path))
-        .unwrap_or(fallback)
+    // The launcher and Stop hook must resolve the same directory even when
+    // their write permissions differ.
+    env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|path| PathBuf::from(path).join("open-wake"))
+        .unwrap_or_else(|| PathBuf::from("/tmp").join(format!("open-wake-{}", current_user_name())))
 }
 
 pub(crate) fn directory_can_be_created(path: &Path) -> bool {
@@ -363,27 +352,152 @@ pub fn current_session_id(explicit: Option<String>) -> Result<String, String> {
         })
 }
 
-pub fn arm(state_dir: &Path, request: ArmRequest) -> Result<Condition, String> {
-    validate_request(&request)?;
-    let _lock = lock_condition(state_dir, &request.session_id)?;
-    let path = condition_path(state_dir, &request.session_id);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachAction {
+    Armed,
+    AlreadyActive,
+    Completed,
+    Unknown,
+}
 
-    match read_condition(&path) {
-        Ok(existing) if existing.status.is_active() => {
+#[derive(Debug, Serialize)]
+pub struct Attachment {
+    pub action: AttachAction,
+    pub job_status: job::JobSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_every_ms: Option<u64>,
+}
+
+pub fn attach(
+    root: &Path,
+    state_dir: &Path,
+    id: &str,
+    session_id: String,
+    timeout: Duration,
+    checkpoint_every: Option<Duration>,
+) -> Result<Attachment, String> {
+    let root = root.canonicalize().map_err(io_error("resolve job root"))?;
+    let _history = job::lock_history(&root)?;
+    let mut snapshot = job::snapshot(&root, id)?;
+    let reference = JobReference {
+        root,
+        id: id.to_owned(),
+    };
+    let same_job = |condition: &Condition| {
+        condition.status.is_active()
+            && condition
+                .job
+                .as_ref()
+                .is_some_and(|job| job.id == reference.id && job.root == reference.root)
+    };
+    let (action, wait) = if snapshot.is_ready() {
+        // A known result never needs a writable runtime directory.
+        let existing = status(state_dir, &session_id)
+            .ok()
+            .flatten()
+            .filter(same_job);
+        (terminal_action(&snapshot), existing)
+    } else {
+        let state_dir = job::canonical_state_dir(state_dir)?;
+        if state_dir != snapshot.state_dir {
             return Err(format!(
-                "condition {} is already active for this Codex session (status: {:?})",
-                existing.id, existing.status
+                "use the job's original state directory {}",
+                snapshot.state_dir.display()
             ));
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("read existing condition: {error}")),
-    }
+        let _session = lock_condition(&state_dir, &session_id)?;
+        let existing = active_wait(&state_dir, &session_id)?;
+        // The job may have finished while waiting for the session lock.
+        snapshot = job::snapshot(&reference.root, id)?;
+        if snapshot.is_ready() {
+            (terminal_action(&snapshot), existing.filter(same_job))
+        } else if let Some(wait) = existing {
+            if !same_job(&wait) {
+                return Err(active_wait_error(&wait));
+            }
+            (AttachAction::AlreadyActive, Some(wait))
+        } else if snapshot.state == job::JobState::Starting {
+            return Err(
+                "job startup is unconfirmed. Retry attach after supervisor acknowledgement".into(),
+            );
+        } else {
+            let request = ArmRequest {
+                session_id,
+                label: snapshot.label.clone(),
+                cwd: env::current_dir().map_err(io_error("read current directory"))?,
+                command: Vec::new(),
+                timeout,
+                poll_every: Duration::from_secs(1),
+                check_timeout: Duration::ZERO,
+                checkpoint_every,
+                job: Some(reference),
+            };
+            validate_request(&request)?;
+            (
+                AttachAction::Armed,
+                Some(write_new_wait(&state_dir, request)?),
+            )
+        }
+    };
+    Ok(Attachment {
+        action,
+        job_status: snapshot,
+        condition_id: wait.as_ref().map(|condition| condition.id.clone()),
+        timeout_ms: wait.as_ref().map(|condition| condition.timeout_ms),
+        checkpoint_every_ms: wait.and_then(|condition| condition.checkpoint_every_ms),
+    })
+}
 
+fn terminal_action(snapshot: &job::JobSnapshot) -> AttachAction {
+    if snapshot.state == job::JobState::Completed {
+        AttachAction::Completed
+    } else {
+        AttachAction::Unknown
+    }
+}
+
+fn active_wait(state_dir: &Path, session_id: &str) -> Result<Option<Condition>, String> {
+    match read_condition(&condition_path(state_dir, session_id)) {
+        Ok(condition) if condition.status.is_active() => Ok(Some(condition)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read existing condition: {error}")),
+    }
+}
+
+fn active_wait_error(existing: &Condition) -> String {
+    format!(
+        "condition {} is already active for this Codex session (status: {:?})",
+        existing.id, existing.status
+    )
+}
+
+pub fn arm(state_dir: &Path, request: ArmRequest) -> Result<Condition, String> {
+    validate_request(&request)?;
+    let _history = request
+        .job
+        .as_ref()
+        .map(|reference| job::lock_initial_wait(reference, state_dir, &request.session_id))
+        .transpose()?;
+    let _lock = lock_condition(state_dir, &request.session_id)?;
+    if let Some(existing) = active_wait(state_dir, &request.session_id)? {
+        return Err(active_wait_error(&existing));
+    }
+    write_new_wait(state_dir, request)
+}
+
+// Caller holds the session lock and has checked for conflicting waits.
+fn write_new_wait(state_dir: &Path, request: ArmRequest) -> Result<Condition, String> {
+    let path = condition_path(state_dir, &request.session_id);
     let created_at_ms = now_ms();
     let checkpoint_every_ms = request.checkpoint_every.map(duration_ms);
     let condition = Condition {
-        version: 3,
+        version: CONDITION_VERSION,
         id: new_condition_id(),
         session_id: request.session_id,
         label: request.label,
@@ -397,9 +511,12 @@ pub fn arm(state_dir: &Path, request: ArmRequest) -> Result<Condition, String> {
         next_checkpoint_at_ms: checkpoint_every_ms.map(|interval| created_at_ms + interval),
         checkpoints: 0,
         job: request.job,
+        job_outcome: None,
         status: ConditionStatus::Armed,
         attempts: 0,
+        consecutive_check_timeouts: 0,
         last_exit_code: None,
+        last_signal: None,
         last_output: String::new(),
         resolved_at_ms: None,
         pending_notification: None,
@@ -463,14 +580,7 @@ pub fn cancel_if_current(
 }
 
 fn cancel_condition(path: &Path, mut condition: Condition) -> Result<Condition, String> {
-    if matches!(
-        condition.status,
-        ConditionStatus::CancelRequested | ConditionStatus::Cancelled
-    ) {
-        if condition.status != ConditionStatus::Cancelled || condition.resolved_at_ms.is_none() {
-            mark_resolved(&mut condition, ConditionStatus::Cancelled);
-            write_condition(path, &condition).map_err(io_error("resolve legacy cancellation"))?;
-        }
+    if condition.status == ConditionStatus::Cancelled {
         return Ok(condition);
     }
     if !condition.status.is_active() {
@@ -511,20 +621,21 @@ pub fn handle_stop_hook(state_dir: &Path, input: &StopHookInput) -> Result<HookR
             Err(error) => return Err(format!("read condition: {error}")),
         };
         if condition.status == ConditionStatus::Waiting
-            && watcher_status(&path, &condition, now_ms()).state != WatcherState::Stale
+            && watcher_status(&path, &condition, now_ms()).state == WatcherState::Alive
         {
-            // A fresh lease already has an owner, and a legacy v1 record may
-            // still be owned by a hook from the previous binary version.
             return Ok(HookResult::Noop);
         }
         let owner_id = new_condition_id();
-        migrate_condition_to_current(&mut condition);
-        if let Ok(old_lease) = read_hook_lease(&hook_lease_path(state_dir, &input.session_id)) {
-            let _ = fs::remove_file(condition_check_output_path(
-                state_dir,
-                &condition,
-                &old_lease.owner_id,
-            ));
+        match read_hook_lease(&hook_lease_path(state_dir, &input.session_id)) {
+            Ok(old_lease) => {
+                let _ = fs::remove_file(condition_check_output_path(
+                    state_dir,
+                    &condition,
+                    &old_lease.owner_id,
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("read hook lease: {error}")),
         }
         let started_at_ms = now_ms();
         let lease = HookLease {
@@ -553,13 +664,17 @@ pub fn handle_stop_hook(state_dir: &Path, input: &StopHookInput) -> Result<HookR
     };
     let condition_id = condition.id.clone();
     let outcome = (|| -> Result<HookResult, String> {
-        let _heartbeat_guard = spawn_hook_heartbeat(
-            state_dir.to_owned(),
-            input.session_id.clone(),
-            condition.id.clone(),
-            owner_id.clone(),
-        );
-        let mut predicate_process_guard = PredicateProcessGuard::spawn()?;
+        let mut predicate_guard = None;
+        let set_phase = |phase, starts_check| {
+            set_hook_phase(
+                state_dir,
+                &input.session_id,
+                &condition_id,
+                &owner_id,
+                phase,
+                starts_check,
+            )
+        };
 
         loop {
             let Some(current) = load_waiting_condition(
@@ -575,14 +690,7 @@ pub fn handle_stop_hook(state_dir: &Path, input: &StopHookInput) -> Result<HookR
             condition = current;
 
             if condition.pending_notification.is_some() {
-                if !set_hook_phase(
-                    state_dir,
-                    &input.session_id,
-                    &condition_id,
-                    &owner_id,
-                    HookPhase::Delivering,
-                    false,
-                )? {
+                if !set_phase(HookPhase::Delivering, false)? {
                     return Ok(HookResult::Noop);
                 }
                 return Ok(HookResult::Continue(format_pending_notification(
@@ -590,115 +698,41 @@ pub fn handle_stop_hook(state_dir: &Path, input: &StopHookInput) -> Result<HookR
                 )?));
             }
 
-            if now_ms() >= condition_deadline_ms(&condition) {
-                let ready_job = ready_job_summary(&condition);
-                let Some(pending) = update_waiting_condition(
+            if !set_phase(HookPhase::Checking, true)? {
+                return Ok(HookResult::Noop);
+            }
+            let updated = if let Some(job) = &condition.job {
+                observe_job(state_dir, &condition, &owner_id, job)?
+            } else if now_ms() >= condition_deadline_ms(&condition) {
+                update_waiting_condition(
                     state_dir,
                     &input.session_id,
                     &condition_id,
                     &owner_id,
                     "resolve condition deadline",
                     None,
-                    |current| {
-                        if let Some(summary) = &ready_job {
-                            current.attempts += 1;
-                            current.last_exit_code = Some(0);
-                            current.last_output.clone_from(summary);
-                            queue_notification(current, NotificationKind::Succeeded);
-                        } else {
-                            queue_notification(current, NotificationKind::TimedOut);
-                        }
-                    },
+                    |current| queue_notification(current, NotificationKind::TimedOut),
                 )?
-                else {
-                    return Ok(HookResult::Noop);
+            } else {
+                let guard = match &mut predicate_guard {
+                    Some(guard) => guard,
+                    None => predicate_guard.insert(PredicateProcessGuard::spawn()?),
                 };
-                return Ok(HookResult::Continue(format_pending_notification(&pending)?));
-            }
-
-            let remaining = Duration::from_millis(
-                condition
-                    .timeout_ms
-                    .saturating_sub(now_ms().saturating_sub(condition.created_at_ms)),
-            );
-            if !set_hook_phase(
-                state_dir,
-                &input.session_id,
-                &condition_id,
-                &owner_id,
-                HookPhase::Checking,
-                true,
-            )? {
-                return Ok(HookResult::Noop);
-            }
-            let check = match run_check(
-                state_dir,
-                &condition,
-                &owner_id,
-                remaining,
-                &mut predicate_process_guard,
-            ) {
-                Ok(check) => check,
-                Err(error) => {
-                    let Some(failed) = update_waiting_condition(
-                        state_dir,
-                        &input.session_id,
-                        &condition_id,
-                        &owner_id,
-                        "record condition failure",
-                        Some(now_ms()),
-                        |current| {
-                            current.attempts += 1;
-                            current.last_output.clone_from(&error);
-                            queue_notification(current, NotificationKind::Failed);
-                        },
-                    )?
-                    else {
-                        return Ok(HookResult::Noop);
-                    };
-                    return Ok(HookResult::Continue(format_pending_notification(&failed)?));
-                }
+                let check = run_check(state_dir, &condition, &owner_id, guard, || {
+                    set_phase(HookPhase::Checking, false)
+                });
+                let observed_at_ms = now_ms();
+                update_waiting_condition(
+                    state_dir,
+                    &input.session_id,
+                    &condition_id,
+                    &owner_id,
+                    "record condition check",
+                    Some(observed_at_ms),
+                    |current| record_predicate_check(current, check, observed_at_ms),
+                )?
             };
-            let observed_at_ms = now_ms();
-            let deadline_at_ms = condition_deadline_ms(&condition);
-            let ready_job = (observed_at_ms >= deadline_at_ms)
-                .then(|| ready_job_summary(&condition))
-                .flatten();
-            let Some(updated) = update_waiting_condition(
-                state_dir,
-                &input.session_id,
-                &condition_id,
-                &owner_id,
-                "record condition check",
-                Some(observed_at_ms),
-                |current| {
-                    current.attempts += 1;
-                    if let Some(summary) = &ready_job {
-                        current.last_exit_code = Some(0);
-                        current.last_output.clone_from(summary);
-                        queue_notification(current, NotificationKind::Succeeded);
-                    } else {
-                        current.last_exit_code = check.exit_code;
-                        current.last_output.clone_from(&check.output);
-                        let deadline_at_ms = condition_deadline_ms(current);
-                        if check.exit_code == Some(0)
-                            && !check.timed_out
-                            && observed_at_ms < deadline_at_ms
-                        {
-                            queue_notification(current, NotificationKind::Succeeded);
-                        } else if observed_at_ms >= deadline_at_ms {
-                            queue_notification(current, NotificationKind::TimedOut);
-                        } else if current
-                            .next_checkpoint_at_ms
-                            .is_some_and(|checkpoint_at_ms| observed_at_ms >= checkpoint_at_ms)
-                        {
-                            current.checkpoints += 1;
-                            queue_notification(current, NotificationKind::Checkpoint);
-                        }
-                    }
-                },
-            )?
-            else {
+            let Some(updated) = updated else {
                 return Ok(HookResult::Noop);
             };
             condition = updated;
@@ -709,17 +743,19 @@ pub fn handle_stop_hook(state_dir: &Path, input: &StopHookInput) -> Result<HookR
                 )?));
             }
 
-            let remaining_ms = condition
-                .timeout_ms
-                .saturating_sub(now_ms().saturating_sub(condition.created_at_ms));
-            let checkpoint_ms = condition
-                .next_checkpoint_at_ms
-                .map(|checkpoint| checkpoint.saturating_sub(now_ms()))
-                .unwrap_or(u64::MAX);
-            let sleep_for =
-                Duration::from_millis(condition.poll_every_ms.min(remaining_ms).min(checkpoint_ms));
-            if !sleep_for.is_zero() {
-                thread::sleep(sleep_for);
+            let next_check = now_ms()
+                .saturating_add(condition.poll_every_ms)
+                .min(condition_deadline_ms(&condition))
+                .min(condition.next_checkpoint_at_ms.unwrap_or(u64::MAX));
+            loop {
+                let remaining = Duration::from_millis(next_check.saturating_sub(now_ms()));
+                if remaining.is_zero() {
+                    break;
+                }
+                thread::sleep(remaining.min(HOOK_LEASE_REFRESH_INTERVAL));
+                if now_ms() < next_check && !set_phase(HookPhase::Sleeping, false)? {
+                    return Ok(HookResult::Noop);
+                }
             }
         }
     })();
@@ -736,13 +772,46 @@ pub fn handle_stop_hook(state_dir: &Path, input: &StopHookInput) -> Result<HookR
     }
 }
 
-fn ready_job_summary(condition: &Condition) -> Option<String> {
-    condition
-        .job
-        .as_ref()
-        .and_then(|reference| job::snapshot(&reference.root, &reference.id).ok())
-        .filter(|snapshot| snapshot.is_ready())
-        .map(|snapshot| format!("{}\n", snapshot.summary()))
+fn observe_job(
+    state_dir: &Path,
+    condition: &Condition,
+    owner_id: &str,
+    job: &JobReference,
+) -> Result<Option<Condition>, String> {
+    // Always read a final snapshot at or after the deadline, even on a late Stop.
+    let started_at_ms = now_ms();
+    let observation = job::observe(job);
+    let observed_at_ms = now_ms();
+    update_waiting_condition(
+        state_dir,
+        &condition.session_id,
+        &condition.id,
+        owner_id,
+        "record job observation",
+        Some(observed_at_ms),
+        |current| {
+            current.attempts += 1;
+            let deadline = condition_deadline_ms(current);
+            match observation {
+                Ok(Some(outcome)) => {
+                    current.job_outcome = Some(outcome);
+                    queue_notification(current, NotificationKind::Succeeded);
+                }
+                Err(error) => {
+                    current.job_outcome = Some(job::JobOutcome::Unknown);
+                    current.last_output = error;
+                    queue_notification(current, NotificationKind::Failed);
+                }
+                Ok(None) if started_at_ms >= deadline => {
+                    queue_notification(current, NotificationKind::TimedOut);
+                }
+                Ok(None) if observed_at_ms < deadline => {
+                    queue_due_checkpoint(current, observed_at_ms);
+                }
+                Ok(None) => {} // The snapshot crossed the deadline. Recheck without sleeping.
+            }
+        },
+    )
 }
 
 fn recover_owned_hook_failure(
@@ -761,6 +830,7 @@ fn recover_owned_hook_failure(
         None,
         |current| {
             current.last_exit_code = None;
+            current.last_signal = None;
             current.last_output = format!("open-wake hook failed internally: {error}");
             queue_notification(current, NotificationKind::Failed);
         },
@@ -878,8 +948,8 @@ pub fn hook_config(binary: &Path) -> Value {
 }
 
 fn validate_request(request: &ArmRequest) -> Result<(), String> {
-    if request.command.is_empty() {
-        return Err("predicate command is required after --".to_owned());
+    if request.command.is_empty() != request.job.is_some() {
+        return Err("expected exactly one predicate or job".to_owned());
     }
     if request.timeout.is_zero() {
         return Err("--timeout must be greater than zero".to_owned());
@@ -893,7 +963,7 @@ fn validate_request(request: &ArmRequest) -> Result<(), String> {
     if request.poll_every < MIN_POLL_INTERVAL {
         return Err("--poll-every must be at least 50ms".to_owned());
     }
-    if request.check_timeout.is_zero() {
+    if request.job.is_none() && request.check_timeout.is_zero() {
         return Err("--check-timeout must be greater than zero".to_owned());
     }
     if let Some(checkpoint_every) = request.checkpoint_every {
@@ -913,27 +983,87 @@ fn validate_request(request: &ArmRequest) -> Result<(), String> {
     Ok(())
 }
 
+fn queue_due_checkpoint(condition: &mut Condition, observed_at_ms: u64) {
+    if condition
+        .next_checkpoint_at_ms
+        .is_some_and(|checkpoint| observed_at_ms >= checkpoint)
+    {
+        condition.checkpoints += 1;
+        queue_notification(condition, NotificationKind::Checkpoint);
+    }
+}
+
+fn record_predicate_check(
+    current: &mut Condition,
+    check: Result<CheckResult, String>,
+    observed_at_ms: u64,
+) {
+    current.attempts += 1;
+    current.last_exit_code = None;
+    current.last_signal = None;
+    let outcome = match check {
+        Err(error) => {
+            current.last_output = error;
+            Some(NotificationKind::Failed)
+        }
+        Ok(CheckResult {
+            status: None,
+            output,
+        }) => {
+            current.consecutive_check_timeouts =
+                current.consecutive_check_timeouts.saturating_add(1);
+            current.last_output = output;
+            (current.consecutive_check_timeouts >= 3).then_some(NotificationKind::Failed)
+        }
+        Ok(CheckResult {
+            status: Some(status),
+            output,
+        }) => {
+            current.consecutive_check_timeouts = 0;
+            current.last_exit_code = status.code();
+            current.last_output = output;
+            match status.code() {
+                Some(0) => Some(NotificationKind::Succeeded),
+                Some(1) => None,
+                Some(_) => Some(NotificationKind::Failed),
+                None => {
+                    current.last_signal = status.signal();
+                    Some(NotificationKind::Failed)
+                }
+            }
+        }
+    };
+    if observed_at_ms >= condition_deadline_ms(current) {
+        queue_notification(current, NotificationKind::TimedOut);
+    } else if let Some(kind) = outcome {
+        queue_notification(current, kind);
+    } else {
+        queue_due_checkpoint(current, observed_at_ms);
+    }
+}
+
 fn run_check(
     state_dir: &Path,
     condition: &Condition,
     owner_id: &str,
-    remaining: Duration,
     process_guard: &mut PredicateProcessGuard,
+    refresh: impl Fn() -> Result<bool, String>,
 ) -> Result<CheckResult, String> {
     let output_path = condition_check_output_path(state_dir, condition, owner_id);
-    let result = run_check_with_output(condition, remaining, &output_path, process_guard);
+    let result = run_check_with_output(condition, &output_path, process_guard, refresh);
     let _ = fs::remove_file(output_path);
     result
 }
 
 fn run_check_with_output(
     condition: &Condition,
-    remaining: Duration,
     output_path: &Path,
     process_guard: &mut PredicateProcessGuard,
+    refresh: impl Fn() -> Result<bool, String>,
 ) -> Result<CheckResult, String> {
     let output = open_private_truncate(output_path).map_err(io_error("open check output"))?;
     let error_output = output.try_clone().map_err(io_error("clone check output"))?;
+    let started = Instant::now();
     let mut child = Command::new(&condition.command[0])
         .args(&condition.command[1..])
         .current_dir(&condition.cwd)
@@ -942,53 +1072,45 @@ fn run_check_with_output(
         .stderr(Stdio::from(error_output))
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("start predicate {:?}: {error}", condition.command))?;
-    if let Err(error) = process_guard.watch(child.id()) {
+        .map_err(io_error("start predicate"))?;
+    let result = (|| {
+        process_guard.watch(child.id())?;
+        let mut refreshed = started;
+        let timeout = Duration::from_millis(condition.check_timeout_ms);
+        loop {
+            if let Some(status) = child.try_wait().map_err(io_error("wait for predicate"))? {
+                return Ok(Some(status));
+            }
+            let remaining = timeout
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_millis(
+                    condition_deadline_ms(condition).saturating_sub(now_ms()),
+                ));
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            if refreshed.elapsed() >= HOOK_LEASE_REFRESH_INTERVAL {
+                if !refresh()? {
+                    return Err("predicate no longer owns its wait".to_owned());
+                }
+                refreshed = Instant::now();
+            }
+            thread::sleep(remaining.min(MIN_POLL_INTERVAL));
+        }
+    })();
+    if !matches!(result, Ok(Some(_))) {
+        // A timeout, cancellation or error stops only this predicate's process group.
         unsafe {
             libc::kill(-(child.id() as i32), libc::SIGKILL);
         }
-        let _ = child.wait();
-        return Err(error);
+        let _ = child.kill();
+        child.wait().map_err(io_error("reap predicate"))?;
     }
-
-    let started = std::time::Instant::now();
-    let check_timeout = Duration::from_millis(condition.check_timeout_ms).min(remaining);
-    let (exit_code, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                process_guard.clear()?;
-                break (status.code(), false);
-            }
-            Ok(None) if started.elapsed() < check_timeout => {
-                thread::sleep(MIN_POLL_INTERVAL);
-            }
-            Ok(None) => {
-                // The predicate may have children. Its dedicated process group lets a timed-out
-                // check terminate the whole tree instead of leaking background descendants.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let status = child.wait().map_err(io_error("reap timed-out predicate"))?;
-                process_guard.clear()?;
-                break (status.code(), true);
-            }
-            Err(error) => {
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.wait();
-                process_guard.clear()?;
-                return Err(format!("wait for predicate: {error}"));
-            }
-        }
-    };
-
+    process_guard.clear()?;
     Ok(CheckResult {
-        exit_code,
+        status: result?,
         output: read_tail(output_path, OUTPUT_LIMIT_BYTES)
             .map_err(io_error("read check output"))?,
-        timed_out,
     })
 }
 
@@ -1012,34 +1134,6 @@ fn queue_notification(condition: &mut Condition, kind: NotificationKind) {
     });
 }
 
-fn migrate_condition_to_current(condition: &mut Condition) {
-    if condition.version != 1 {
-        condition.version = 3;
-        return;
-    }
-    let observed_at_ms = now_ms();
-    let remaining_timeout_ms = condition
-        .timeout_ms
-        .saturating_sub(observed_at_ms.saturating_sub(condition.created_at_ms));
-    let legacy_checkpoint_every_ms = condition.checkpoint_every_ms;
-    let migrated_checkpoint_every_ms = legacy_checkpoint_every_ms
-        .map(|interval_ms| interval_ms.max(duration_ms(MIN_CHECKPOINT_INTERVAL)));
-    let migrated_checkpoint_every_ms =
-        migrated_checkpoint_every_ms.filter(|interval_ms| *interval_ms < remaining_timeout_ms);
-
-    condition.version = 3;
-    let preserve_next_checkpoint = legacy_checkpoint_every_ms.is_some()
-        && legacy_checkpoint_every_ms == migrated_checkpoint_every_ms
-        && condition
-            .next_checkpoint_at_ms
-            .is_some_and(|checkpoint_at_ms| checkpoint_at_ms <= condition_deadline_ms(condition));
-    condition.checkpoint_every_ms = migrated_checkpoint_every_ms;
-    if !preserve_next_checkpoint {
-        condition.next_checkpoint_at_ms = migrated_checkpoint_every_ms
-            .map(|interval_ms| observed_at_ms.saturating_add(interval_ms));
-    }
-}
-
 fn format_pending_notification(condition: &Condition) -> Result<String, String> {
     let notification = condition
         .pending_notification
@@ -1061,78 +1155,86 @@ fn format_pending_notification(condition: &Condition) -> Result<String, String> 
 }
 
 fn format_continuation(condition: &Condition) -> String {
-    let label = condition_label(condition);
-    let elapsed_ms = condition
-        .resolved_at_ms
-        .unwrap_or_else(now_ms)
-        .saturating_sub(condition.created_at_ms);
-    let command = condition
-        .command
-        .iter()
-        .map(|argument| shell_quote(OsStr::new(argument)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let exit_code = condition
-        .last_exit_code
-        .map_or_else(|| "unavailable".to_owned(), |code| code.to_string());
     let outcome = match condition.status {
         ConditionStatus::Succeeded => "condition met",
-        ConditionStatus::TimedOut => "deadline reached before the condition became true",
+        ConditionStatus::TimedOut => "deadline reached",
         ConditionStatus::Failed => "condition check failed",
         _ => "condition resolved",
     };
-    let mut message = format!(
-        "open-wake: {outcome} for `{label}` after {} ({} checks). Continue the task now. Predicate: `{command}`. Last exit code: {exit_code}.",
-        humantime::format_duration(Duration::from_millis(elapsed_ms)),
-        condition.attempts,
-    );
-    append_job_context(&mut message, condition);
-    if !condition.last_output.trim().is_empty() {
-        message.push_str("\n\nLast predicate output (bounded):\n```text\n");
-        message.push_str(condition.last_output.trim_end());
-        message.push_str("\n```");
-    }
-    message
+    format_message(
+        condition,
+        outcome,
+        condition.resolved_at_ms.unwrap_or_else(now_ms),
+    )
 }
 
 fn format_checkpoint(condition: &Condition, checkpoint_at_ms: u64) -> String {
-    let label = condition_label(condition);
-    let mut message = format!(
-        "open-wake: progress checkpoint {} for `{label}` after {} ({} checks). The same condition remains armed; inspect progress now, then finish the turn to keep waiting or run `open-wake cancel` to stop future wake-ups.",
-        condition.checkpoints,
-        humantime::format_duration(Duration::from_millis(
-            checkpoint_at_ms.saturating_sub(condition.created_at_ms)
-        )),
-        condition.attempts,
-    );
-    append_job_context(&mut message, condition);
-    if !condition.last_output.trim().is_empty() {
-        message.push_str("\n\nLast predicate output (bounded):\n```text\n");
-        message.push_str(condition.last_output.trim_end());
-        message.push_str("\n```");
-    }
-    message
+    let outcome = format!("progress checkpoint {}", condition.checkpoints);
+    format_message(condition, &outcome, checkpoint_at_ms)
 }
 
-fn condition_label(condition: &Condition) -> &str {
-    condition
-        .label
-        .as_deref()
-        .or_else(|| condition.job.as_ref().map(|job| job.id.as_str()))
-        .unwrap_or(&condition.id)
+fn format_message(condition: &Condition, outcome: &str, at_ms: u64) -> String {
+    let elapsed = Duration::from_millis(at_ms.saturating_sub(condition.created_at_ms));
+    let mut message = format!(
+        "open-wake: {outcome} after {} ({} checks).",
+        humantime::format_duration(elapsed),
+        condition.attempts
+    );
+    if let Some(label) = &condition.label {
+        message.push_str(" Label: ");
+        message.extend(label.chars().take(80));
+        message.push('.');
+    }
+    append_job_context(&mut message, condition);
+    if let Some(code) = condition.last_exit_code {
+        message.push_str(&format!(" Last exit code: {code}."));
+    }
+    if let Some(signal) = condition.last_signal {
+        message.push_str(&format!(" Predicate terminated by signal {signal}."));
+    }
+    if condition.consecutive_check_timeouts > 0 {
+        message.push_str(&format!(
+            " Predicate timed out ({} consecutive).",
+            condition.consecutive_check_timeouts
+        ));
+    }
+    if condition.status == ConditionStatus::Waiting {
+        message.push_str(" The same condition remains armed. Report progress and finish the turn to continue waiting.");
+    }
+    if !condition.last_output.trim().is_empty() {
+        message.push_str("\n\nEvidence:\n");
+        let output = condition.last_output.trim_end();
+        let mut start = output
+            .len()
+            .saturating_sub(OUTPUT_LIMIT_BYTES.saturating_sub(message.len() + 1));
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        message.push_str(&output[start..]);
+        message.push('\n');
+    }
+    if message.len() > OUTPUT_LIMIT_BYTES {
+        let mut end = OUTPUT_LIMIT_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    message
 }
 
 fn append_job_context(message: &mut String, condition: &Condition) {
     if let Some(job) = &condition.job {
-        message.push_str(&format!(
-            " Job ID: `{}`. Full combined stdout/stderr log: `{}`. Use native tools such as `tail` or `rg` to inspect it; open-wake will not print the full log.",
-            job.id,
-            job.log_path.display()
-        ));
-        if condition.status == ConditionStatus::TimedOut {
-            message.push_str(
-                " The open-wake deadline does not terminate the supervised command; inspect the job before deciding what to stop.",
-            );
+        message.push_str(&format!(" Job ID `{}`", job.id));
+        if let Some(outcome) = condition.job_outcome {
+            message.push_str(&format!(", {outcome}"));
+        }
+        message.push('.');
+        if matches!(
+            condition.status,
+            ConditionStatus::TimedOut | ConditionStatus::Failed
+        ) {
+            message.push_str(" The command may still be running. Verify before relaunching.");
         }
     }
 }
@@ -1214,20 +1316,10 @@ fn watcher_status(
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let legacy_recent = condition.version == 1
-                && !legacy_condition_is_stale(condition_path, condition, observed_at_ms);
-            WatcherStatus::without_owner(
-                if legacy_recent {
-                    WatcherState::LegacyUnknown
-                } else {
-                    WatcherState::Stale
-                },
-                condition.id.clone(),
-                None,
-            )
+            WatcherStatus::without_owner(WatcherState::Stale, condition.id.clone(), None)
         }
         Err(error) => WatcherStatus::without_owner(
-            WatcherState::Stale,
+            WatcherState::Invalid,
             condition.id.clone(),
             Some(error.to_string()),
         ),
@@ -1242,25 +1334,10 @@ fn process_exists(pid: u32) -> bool {
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn legacy_condition_is_stale(
-    condition_path: &Path,
-    condition: &Condition,
-    observed_at_ms: u64,
-) -> bool {
-    let maximum_update_gap = Duration::from_millis(
-        condition
-            .poll_every_ms
-            .saturating_add(condition.check_timeout_ms),
-    ) + LEGACY_HOOK_GRACE_MARGIN;
-    let grace_ms = duration_ms(maximum_update_gap.max(Duration::from_secs(30)));
-    match fs::metadata(condition_path).and_then(|metadata| metadata.modified()) {
-        Ok(modified) => observed_at_ms.saturating_sub(system_time_ms(modified)) >= grace_ms,
-        Err(_) => true,
-    }
-}
-
 fn lock_condition(state_dir: &Path, session_id: &str) -> Result<File, String> {
-    state::ensure_state_dir(state_dir).map_err(io_error("create state directory"))?;
+    state::ensure_state_dir(state_dir).map_err(|error| {
+        format!("cannot prepare state directory {}: {error}. The command and Stop hook need the same private directory. Use native waiting if permissions differ", state_dir.display())
+    })?;
     let lock_path = condition_lock_path(state_dir, session_id);
     let lock = OpenOptions::new()
         .create(true)
@@ -1270,13 +1347,17 @@ fn lock_condition(state_dir: &Path, session_id: &str) -> Result<File, String> {
         .mode(0o600)
         .open(&lock_path)
         .map_err(io_error("open condition lock"))?;
+    lock_exclusive(lock)
+}
+
+fn lock_exclusive(lock: File) -> Result<File, String> {
     loop {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
             return Ok(lock);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
-            return Err(format!("lock condition: {error}"));
+            return Err(format!("acquire lock: {error}"));
         }
     }
 }
@@ -1382,8 +1463,10 @@ fn set_hook_phase(
     let lease_path = hook_lease_path(state_dir, session_id);
     let mut lease = read_hook_lease(&lease_path).map_err(io_error("read hook phase lease"))?;
     let observed_at_ms = now_ms();
-    lease.phase = Some(phase);
-    lease.phase_at_ms = Some(observed_at_ms);
+    if lease.phase != Some(phase) {
+        lease.phase = Some(phase);
+        lease.phase_at_ms = Some(observed_at_ms);
+    }
     lease.heartbeat_at_ms = observed_at_ms;
     if starts_check {
         lease.last_check_started_at_ms = Some(observed_at_ms);
@@ -1418,92 +1501,34 @@ fn write_hook_lease(path: &Path, lease: &HookLease) -> io::Result<()> {
 }
 
 fn validate_hook_lease(lease: &HookLease) -> io::Result<()> {
-    if !matches!(lease.version, 1 | 2)
-        || lease.pid == 0
+    if lease.version != 2 {
+        return Err(io::Error::other(format!(
+            "unsupported hook lease version {}",
+            lease.version
+        )));
+    }
+    if lease.pid == 0
         || lease.pid > i32::MAX as u32
         || lease.condition_id.is_empty()
         || lease.owner_id.is_empty()
     {
         return Err(io::Error::other("invalid hook owner lease"));
     }
-    if lease.version == 2
-        && (lease.phase.is_none()
-            || lease.started_at_ms.is_none()
-            || lease.phase_at_ms.is_none()
-            || lease.parent_pid.is_none()
-            || lease.process_group_id.is_none())
+    if lease.phase.is_none()
+        || lease.started_at_ms.is_none()
+        || lease.phase_at_ms.is_none()
+        || lease.parent_pid.is_none()
+        || lease.process_group_id.is_none()
     {
         return Err(io::Error::other("incomplete hook owner diagnostics"));
     }
     Ok(())
 }
 
-fn spawn_hook_heartbeat(
-    state_dir: PathBuf,
-    session_id: String,
-    condition_id: String,
-    owner_id: String,
-) -> HeartbeatGuard {
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    thread::spawn(move || {
-        loop {
-            if thread_stop.load(Ordering::Relaxed) {
-                break;
-            }
-            thread::sleep(HOOK_LEASE_REFRESH_INTERVAL);
-            if thread_stop.load(Ordering::Relaxed) {
-                break;
-            }
-            if !refresh_hook_heartbeat(&state_dir, &session_id, &condition_id, &owner_id) {
-                break;
-            }
-        }
-    });
-    HeartbeatGuard { stop }
-}
-
-struct HeartbeatGuard {
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for HeartbeatGuard {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-fn refresh_hook_heartbeat(
-    state_dir: &Path,
-    session_id: &str,
-    condition_id: &str,
-    owner_id: &str,
-) -> bool {
-    let Ok(_lock) = lock_condition(state_dir, session_id) else {
-        return false;
-    };
-    let path = condition_path(state_dir, session_id);
-    let Ok(condition) = read_condition(&path) else {
-        return false;
-    };
-    if condition.id != condition_id || condition.status != ConditionStatus::Waiting {
-        return false;
-    }
-    let lease_path = hook_lease_path(state_dir, session_id);
-    let Ok(mut lease) = read_hook_lease(&lease_path) else {
-        return false;
-    };
-    if lease.condition_id != condition_id || lease.owner_id != owner_id {
-        return false;
-    }
-    lease.heartbeat_at_ms = now_ms();
-    write_hook_lease(&lease_path, &lease).is_ok()
-}
-
 fn safe_name(value: &str) -> String {
     let mut name = String::with_capacity(value.len());
     for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.') {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || (byte == b'.' && !name.is_empty()) {
             name.push(char::from(byte));
         } else {
             use std::fmt::Write as _;
@@ -1515,8 +1540,14 @@ fn safe_name(value: &str) -> String {
 
 fn read_condition(path: &Path) -> io::Result<Condition> {
     let file = File::open(path)?;
-    let condition: Condition = serde_json::from_reader(file)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let record: Value = serde_json::from_reader(file)?;
+    if record["version"] != CONDITION_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported condition version {}", record["version"]),
+        ));
+    }
+    let condition: Condition = serde_json::from_value(record)?;
     validate_condition(&condition)?;
     Ok(condition)
 }
@@ -1527,7 +1558,7 @@ fn write_condition(path: &Path, condition: &Condition) -> io::Result<()> {
 }
 
 fn validate_condition(condition: &Condition) -> io::Result<()> {
-    if !matches!(condition.version, 1..=3) {
+    if condition.version != CONDITION_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported condition version {}", condition.version),
@@ -1541,35 +1572,29 @@ fn validate_condition(condition: &Condition) -> io::Result<()> {
     if condition.poll_every_ms < duration_ms(MIN_POLL_INTERVAL) {
         return Err(io::Error::other("condition poll interval is too short"));
     }
-    if condition.check_timeout_ms == 0 {
+    if condition.command.is_empty() != condition.job.is_some() {
+        return Err(io::Error::other("expected exactly one predicate or job"));
+    }
+    if condition.job.is_none() && condition.check_timeout_ms == 0 {
         return Err(io::Error::other(
             "condition check timeout must be greater than zero",
         ));
     }
-    if condition.version >= 2
-        && let Some(checkpoint_every_ms) = condition.checkpoint_every_ms
+    if let Some(checkpoint_every_ms) = condition.checkpoint_every_ms
         && (checkpoint_every_ms < duration_ms(MIN_CHECKPOINT_INTERVAL)
             || checkpoint_every_ms >= condition.timeout_ms)
     {
         return Err(io::Error::other("invalid condition checkpoint interval"));
     }
-    if condition.version >= 2
-        && condition.checkpoint_every_ms.is_some() != condition.next_checkpoint_at_ms.is_some()
-    {
+    if condition.checkpoint_every_ms.is_some() != condition.next_checkpoint_at_ms.is_some() {
         return Err(io::Error::other("inconsistent condition checkpoint state"));
     }
-    if condition.version >= 2
-        && condition
-            .next_checkpoint_at_ms
-            .is_some_and(|checkpoint_at_ms| checkpoint_at_ms > condition_deadline_ms(condition))
+    if condition
+        .next_checkpoint_at_ms
+        .is_some_and(|checkpoint_at_ms| checkpoint_at_ms > condition_deadline_ms(condition))
     {
         return Err(io::Error::other(
             "condition checkpoint is after its deadline",
-        ));
-    }
-    if condition.version < 3 && condition.pending_notification.is_some() {
-        return Err(io::Error::other(
-            "legacy condition has a pending notification",
         ));
     }
     if condition.pending_notification.is_some() && condition.status != ConditionStatus::Waiting {
@@ -1602,11 +1627,15 @@ fn open_private_truncate(path: &Path) -> io::Result<File> {
 }
 
 fn read_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let truncated = size > max_bytes as u64;
+    if truncated {
+        file.seek(SeekFrom::Start(size - max_bytes as u64))?;
+    }
     let mut bytes = Vec::new();
-    File::open(path)?.read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > max_bytes;
-    let start = bytes.len().saturating_sub(max_bytes);
-    let mut output = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    file.take(max_bytes as u64).read_to_end(&mut bytes)?;
+    let mut output = String::from_utf8_lossy(&bytes).into_owned();
     if truncated {
         output.insert_str(0, "... output truncated ...\n");
     }
@@ -1626,14 +1655,6 @@ fn new_condition_id() -> String {
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
-fn system_time_ms(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
         .try_into()
@@ -1663,7 +1684,7 @@ mod tests {
 
     #[test]
     fn safe_name_cannot_escape_state_directory() {
-        assert_eq!(safe_name("../../thread/one"), ".._2F.._2Fthread_2Fone");
+        assert_eq!(safe_name("../../thread/one"), "_2E._2F.._2Fthread_2Fone");
         assert_ne!(safe_name("thread/one"), safe_name("thread_2Fone"));
     }
 
@@ -1674,21 +1695,5 @@ mod tests {
             hook_output(HookResult::Continue("ready".to_owned())),
             json!({"decision": "block", "reason": "ready"})
         );
-    }
-
-    #[test]
-    fn unavailable_runtime_directory_uses_the_writable_fallback() {
-        let root = env::temp_dir().join(format!("open-wake-state-choice-{}", new_condition_id()));
-        fs::create_dir(&root).unwrap();
-        let unavailable = root.join("not-a-directory");
-        fs::write(&unavailable, b"").unwrap();
-        let fallback = root.join("fallback");
-
-        assert_eq!(
-            choose_writable_directory(Some(unavailable.join("open-wake")), fallback.clone()),
-            fallback
-        );
-
-        fs::remove_dir_all(root).unwrap();
     }
 }

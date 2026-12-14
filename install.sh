@@ -1,21 +1,21 @@
 #!/bin/sh
 set -eu
 
-repository="${OPEN_WAKE_REPOSITORY:-RainyPixel/open-wake}"
+repository="RainyPixel/open-wake"
+export GH_HOST=github.com
 version="${OPEN_WAKE_VERSION:-latest}"
 bin_dir="${OPEN_WAKE_INSTALL_DIR:-$HOME/.local/bin}"
 scope=""
 
 usage() {
     cat <<'EOF'
-Install the latest open-wake release.
+Install or upgrade open-wake from a signed release. Requires authenticated gh.
 
 Usage: install.sh [--scope project|user] [--version vX.Y.Z] [--bin-dir PATH]
 
 Environment:
   OPEN_WAKE_INSTALL_DIR  Destination directory (default: ~/.local/bin)
   OPEN_WAKE_VERSION      Release tag or latest
-  OPEN_WAKE_REPOSITORY   GitHub owner/repository override
 EOF
 }
 
@@ -49,20 +49,31 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$scope" in
-    ""|project|user|global) ;;
+    ""|project|user) ;;
     *) echo "install.sh: --scope must be project or user" >&2; exit 2 ;;
 esac
 
-case "$version" in
-    latest) release_path="latest/download" ;;
-    *)
-        echo "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || {
-            echo "install.sh: --version must be latest or a vX.Y.Z tag" >&2
-            exit 2
-        }
-        release_path="download/$version"
-        ;;
-esac
+[ -n "$bin_dir" ] || { echo "install.sh: empty destination directory" >&2; exit 2; }
+path_ready=false
+# Project hooks resolve the binary by name. Check the future PATH order
+# even on first install, when the destination does not yet exist.
+remaining="$PATH:"
+while [ -n "$remaining" ]; do
+    directory="${remaining%%:*}"
+    remaining="${remaining#*:}"
+    if [ "$directory" = "$bin_dir" ]; then
+        path_ready=true
+        break
+    fi
+    candidate="${directory:-.}/open-wake"
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        break
+    fi
+done
+if [ "$scope" = "project" ] && [ "$path_ready" = false ]; then
+    echo "install.sh: put $bin_dir on PATH before any other open-wake for project setup" >&2
+    exit 1
+fi
 
 case "$(uname -s)" in
     Linux) os="linux" ;;
@@ -83,23 +94,38 @@ case "$os/$arch" in
     macos/aarch64) target="aarch64-apple-darwin" ;;
 esac
 
-command -v curl >/dev/null 2>&1 || { echo "install.sh: curl is required" >&2; exit 1; }
+command -v gh >/dev/null 2>&1 || { echo "install.sh: GitHub CLI (gh) is required" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { echo "install.sh: tar is required" >&2; exit 1; }
 
-asset="open-wake-$target.tar.gz"
-base_url="https://github.com/$repository/releases/$release_path"
-temporary="$(mktemp -d "${TMPDIR:-/tmp}/open-wake-install.XXXXXX")"
-pending=""
-cleanup() {
-    [ -z "$pending" ] || rm -f "$pending"
-    rm -rf "$temporary"
-}
-trap cleanup EXIT HUP INT TERM
+# Resolve the tag once so downloads cannot straddle two different releases.
+if [ "$version" = "latest" ]; then
+    version="$(gh release view --repo "$repository" --json tagName --jq .tagName)"
+fi
+if ! printf '%s' "$version" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' ||
+    [ "$(printf '%s' "$version" | wc -l)" -ne 0 ]; then
+    echo "install.sh: --version must be latest or a vX.Y.Z tag" >&2
+    exit 2
+fi
+commit="$(gh api "repos/$repository/commits/$version" --jq .sha)"
+[ "${#commit}" -eq 40 ] || { echo "install.sh: cannot resolve $version" >&2; exit 1; }
 
-curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
-    --output "$temporary/$asset" "$base_url/$asset"
-curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
-    --output "$temporary/SHA256SUMS" "$base_url/SHA256SUMS"
+asset="open-wake-$target.tar.gz"
+destination="$bin_dir/open-wake"
+[ ! -d "$destination" ] || { echo "install.sh: $destination is a directory" >&2; exit 1; }
+mkdir -p "$bin_dir"
+# Staging on the destination filesystem makes the final rename atomic.
+temporary="$(mktemp -d "$bin_dir/.open-wake.install.XXXXXX")"
+trap 'rm -rf "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
+
+gh release download "$version" --repo "$repository" --dir "$temporary" \
+    --pattern "$asset" --pattern SHA256SUMS
+
+for artifact in SHA256SUMS "$asset"; do
+    gh attestation verify "$temporary/$artifact" --repo "$repository" \
+        --signer-workflow "$repository/.github/workflows/release-please.yml" \
+        --source-ref refs/heads/main --source-digest "$commit"
+done
 
 expected="$(awk -v asset="$asset" '
     {
@@ -126,38 +152,30 @@ fi
     exit 1
 }
 
-tar -tzf "$temporary/$asset" >"$temporary/archive.list"
-[ "$(grep -c '^open-wake$' "$temporary/archive.list")" -eq 1 ] || {
-    echo "install.sh: release archive has an unexpected layout" >&2
+# Stream only the binary into a regular file in the private staging directory.
+pending="$temporary/open-wake"
+tar -xOzf "$temporary/$asset" open-wake >"$pending"
+chmod 0755 "$pending"
+reported="$("$pending" --version)"
+[ "$reported" = "open-wake ${version#v}" ] || {
+    echo "install.sh: binary does not match $version" >&2
     exit 1
 }
-while IFS= read -r entry; do
-    case "/$entry/" in
-        *"/../"*|"//"*) echo "install.sh: release archive contains an unsafe path" >&2; exit 1 ;;
+if [ -n "$scope" ]; then
+    status=0
+    report="$("$pending" setup --scope "$scope" --dry-run --json)" || status=$?
+    case "$report" in
+        *'"retained_modified"'*)
+            printf '%s\n' "$report" >&2
+            echo "install.sh: existing skill preserved. Review the modified files before upgrading. Binary unchanged." >&2
+            exit 1
+            ;;
     esac
-done <"$temporary/archive.list"
-tar -xzf "$temporary/$asset" -C "$temporary" open-wake
-
-mkdir -p "$bin_dir"
-destination="$bin_dir/open-wake"
-pending="$bin_dir/.open-wake.install.$$"
-cp "$temporary/open-wake" "$pending"
-chmod 0755 "$pending"
-mv "$pending" "$destination"
-pending=""
-
-echo "installed $($destination --version) to $destination"
-
-path_ready=false
-case ":$PATH:" in
-    *":$bin_dir:"*) path_ready=true ;;
-esac
-
-if [ "$scope" = "project" ] && [ "$path_ready" = false ]; then
-    echo "install.sh: installed the binary, but project scope requires $bin_dir on PATH" >&2
-    echo "add it to PATH, then run: open-wake setup --scope project" >&2
-    exit 1
+    [ "$status" -eq 0 ] || exit "$status"
 fi
+
+mv -f "$pending" "$destination"
+echo "installed $reported to $destination"
 
 if [ -n "$scope" ]; then
     "$destination" setup --scope "$scope"
@@ -166,5 +184,5 @@ else
 fi
 
 if [ "$path_ready" = false ]; then
-    echo "warning: add $bin_dir to PATH" >&2
+    echo "warning: put $bin_dir on PATH before any other open-wake" >&2
 fi

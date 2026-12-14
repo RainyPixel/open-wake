@@ -1,100 +1,79 @@
 # Roadmap
 
-This document records direction, not release promises. A feature is considered
-implemented only after its observable behavior has executable coverage. Codex
-CLI is the only supported agent today; every other integration below is still
-research.
+## Delivery decision — keep Stop for now
 
-## Current foundation
+The [App Server experiments](docs/app-server.md) confirmed that a second
+client can deliver a result to the original interactive Codex thread. The
+supervised job could not access that server in the Linux workspace-write test.
+An interrupted turn can also lose an acknowledged queue item. Keep the
+synchronous `Stop` hook as the single supported path. Avoid blind retries of
+App Server messages, a permanent bridge and a second production adapter.
 
-- A terminal-multiplexer-independent Codex `Stop` hook.
-- One durable, session-scoped condition with bounded predicate output.
-- A detached Unix supervisor for small local jobs, exact exit/signal records,
-  persistent combined logs, and a path-only `logs` command.
-- Optional recurring checkpoints that keep the same condition and job active.
-- Recoverable hook-owner leases for interrupted `waiting` conditions, explicit
-  local `--poll-every` semantics, and rate-limited model-visible checkpoints.
-- Two-phase continuation delivery, phase/turn/process diagnostics for abrupt
-  hook exits, and predicate-group cleanup when the hook host disappears.
-- Success, timeout, failure, replacement, and cancellation outcomes.
-- Per-project or per-user setup, read-only doctor checks including missed or
-  expired conditions, stale job heartbeats, and writable state roots,
-  sandbox-aware `/tmp` and `/var/tmp` fallbacks, and safe uninstall.
-- Release Please release PRs, Conventional Commit enforcement, checksummed
-  native archives, one-shot installation, self-update, and 24-hour cached
-  update notices from `doctor`.
+## Execution decision — preserve the owner of the command
 
-## Agent adapters
+Use native execution for sandboxed local work. Reserve detached `run` for
+hosts where the supervisor survives tool exit. Use `arm` for work with an
+independent owner. The [Linux process tests](docs/app-server.md#process-lifetime)
+distinguish a live native command session from a completed launcher.
 
-Before adding an adapter, document and test its capability matrix:
+The [live Stop comparison](docs/app-server.md#live-stop-and-native-waits)
+confirmed delivery with host registration and recovery on the next turn
+after an interruption. At 35 seconds most of the token difference came
+from cached input. Keep native waits for local work. Revisit a foreground
+supervisor only if realistic workloads demonstrate a material benefit.
+Do not infer completion from a PID, relax permissions or launch a second
+copy on an unknown result.
 
-- how a turn can stop without cancelling the underlying session;
-- how a later local event requests exactly one continuation;
-- which stable session identifier binds the condition to that continuation;
-- whether waiting happens outside model execution and consumes no model tokens;
-- which project and user configuration scopes exist;
-- how hook or plugin trust can be inspected by the user;
-- which CLI versions are covered by a real end-to-end test.
+## Committed work
 
-| Agent | Status | First acceptance target |
-| --- | --- | --- |
-| Codex CLI | Implemented | Keep a real `arm → Stop → continuation` test across supported versions |
-| OpenCode | Research | Prove a lifecycle hook and stable session correlation |
-| Aider | Research | Prove a supported continuation path without terminal input injection |
-| Gemini CLI | Research | Prove a lifecycle hook and stable session correlation |
-| Qwen Code | Research | Prove a lifecycle hook and stable session correlation |
-| Goose | Research | Prove a supported continuation path without terminal input injection |
-| Cline CLI | Research | Prove a lifecycle hook and stable session correlation |
-| OpenHands | Research | Define the boundary between its runtime authority and local wake state |
-| GitHub Copilot CLI | Research | Prove a supported continuation path without terminal input injection |
+### Implemented in this branch
 
-The shared adapter interface should be extracted only after a second agent is
-working end to end. That keeps the core based on demonstrated common behavior
-instead of guessed abstractions.
+- Read job snapshots directly. Separate wait status from exit codes, signals
+  and lost supervision. Keep evidence through interrupted delivery.
+- Use predicate exits 0 for ready, 1 for pending and 2+ for failure. Enforce
+  the deadline and three consecutive check timeouts. Check cancellation
+  during long polls and active checks. Bound the complete wake to 4 KiB.
+- Require current formats. Return JSON null for an empty status. Reject an
+  inaccessible configured runtime directory instead of registering elsewhere.
+- Recover jobs through `jobs` and `attach`. Provide explicit age-based `gc`
+  with preview and exclusion of active waits and uncertain results.
+- Keep doctor offline and focused on the installation and current wait.
+  Preserve local skill edits. Use one installer for new installs and upgrades.
+- Exercise [automatic Stop with the candidate](docs/app-server.md#automatic-stop-with-the-candidate)
+  on Codex 0.177.4 in CI with both Code Mode settings and a local provider.
+  Verify job exit, external delivery, cancellation and interruption recovery.
+  Separately test Linux sandbox registration failures and [longer local
+  tool selection](docs/app-server.md#longer-local-check).
+- Share the four native archive builds between CI and release. Run the
+  installer, replacement, Stop and uninstall tests with simulated GitHub
+  responses. Reserve attestation and publication for the release workflow.
 
-## Reliability and ergonomics
+### Before release
 
-- Add explicit, safety-checked job termination semantics. Keep notification
-  cancellation separate from process termination, and refuse unsafe PID reuse
-  guesses after a stale heartbeat.
-- Add explicit job retention and garbage collection with age/size previews;
-  never silently delete logs. Consider optional log rotation or a disk budget.
-- Add a machine-readable event schema for arm, check, wake, timeout, and cancel
-  outcomes beyond the current condition and watcher snapshots while keeping
-  model-visible output bounded.
-- Add adaptive checkpoints based on log/activity changes after fixed periodic
-  checkpoints have real-world usage evidence.
-- Add shell completions and man pages after the command surface stabilizes.
+1. Run a realistic external job with the candidate in a separately reviewed
+   live profile. Check skill discovery, tool choice, duplicate launches,
+   polling and delivery. Keep account usage separate from local provider
+   request counts. Repeat on the latest Codex if it differs from 0.177.4.
+2. Confirm CI on the release commit. Follow the [release procedure](docs/releasing.md)
+   to verify genuine signed downloads, upgrades and uninstall on Linux and
+   macOS, x86-64 and ARM64. Unsigned v0.4.2 cannot exercise provenance
+   verification on a successful installation.
 
-## Distribution and supply chain
+See the [README](README.md) for current commands and the
+[protocol](docs/protocol.md) for ownership and failure handling.
 
-- Publish signed release provenance and verify a signature in addition to the
-  current SHA-256 manifest.
-- Add macOS code signing and notarization.
-- Add Windows process supervision and atomic executable replacement before
-  publishing Windows binaries.
-- Evaluate Homebrew, cargo-binstall, AUR, and other package channels without
-  weakening checksum or version verification.
-- Define tested upgrade and rollback paths for configuration, state formats,
-  binary names, and adapter changes.
+## Deferred until there is evidence of demand
 
-## Verification
+- Grouped waits with one deadline and one wake, job termination through a live
+  supervisor, automatic retention, log rotation and disk budgets.
+- Other agents, shell completions, macOS notarization and package channels.
+  Consider an adapter interface only after a second working integration.
 
-- Build an adapter conformance suite for no-op, success, timeout, failure,
-  cancellation, and duplicate-continuation prevention.
-- Run end-to-end tests against a supported-version matrix of each real agent,
-  not only protocol fixtures or mocked hook input.
-- Add fault-injection coverage for killed supervisors, corrupted state,
-  disappearing working directories, interrupted updates, and unavailable
-  release services. Abrupt hook exit, pending-delivery recovery, and predicate
-  process cleanup already have executable coverage.
-- Verify release installation and self-update from the public artifacts on
-  every supported OS and architecture.
+## Out of scope
 
-## Deliberate non-goals
-
-- Sending keystrokes to tmux, zellij, or a terminal as the primary protocol.
-- Running a permanent daemon by default.
-- Treating a pane, volatile log line, or model conversation as job authority.
-- Allowing predicates to mutate production, retry deployments, or perform
-  cleanup.
+- A Codex orchestrator, command interception, terminal input injection or a
+  permanent Open Wake daemon. Job status comes from the supervisor or a
+  durable external source. Predicates must never perform deployment or cleanup.
+- Independent wake queues, adaptive checkpoints, a predicate language, a public
+  event stream, telemetry or estimates of tokens saved per job.
+- Backward compatibility, Windows support and standalone man pages.
