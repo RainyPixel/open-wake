@@ -1,6 +1,7 @@
 use crate::JobReference;
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -15,7 +16,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const CHILD_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const SUPERVISOR_START_TIMEOUT: Duration = Duration::from_secs(5);
 const SUPERVISOR_START_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-pub const STALE_AFTER: Duration = Duration::from_secs(30);
+pub const STALE_AFTER: Duration = Duration::from_secs(5);
 static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +42,38 @@ pub struct JobResult {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutcome {
+    ExitCode(i32),
+    Signal(i32),
+    Unknown,
+}
+
+impl fmt::Display for JobOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExitCode(code) => write!(f, "exit code {code}"),
+            Self::Signal(signal) => write!(f, "signal {signal}"),
+            Self::Unknown => f.write_str("outcome unknown"),
+        }
+    }
+}
+
+impl JobResult {
+    fn outcome(&self) -> Result<JobOutcome, String> {
+        if self.version != 1 {
+            return Err(format!("unsupported job result version {}", self.version));
+        }
+        match (self.exit_code, self.signal, &self.error) {
+            (Some(code @ 0..=255), None, None) => Ok(JobOutcome::ExitCode(code)),
+            (None, Some(signal @ 1..=127), None) => Ok(JobOutcome::Signal(signal)),
+            (None, None, Some(_)) => Ok(JobOutcome::Unknown),
+            _ => Err("invalid job result".to_owned()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -88,13 +121,7 @@ impl JobSnapshot {
             ),
             JobState::Completed => {
                 let result = self.result.as_ref().expect("completed job has a result");
-                let outcome = if let Some(code) = result.exit_code {
-                    format!("exit code {code}")
-                } else if let Some(signal) = result.signal {
-                    format!("signal {signal}")
-                } else {
-                    "unknown process status".to_owned()
-                };
+                let outcome = result.outcome().expect("validated job result");
                 format!(
                     "job `{label}` completed with {outcome} after {}; log: {}",
                     humantime::format_duration(Duration::from_millis(result.duration_ms)),
@@ -201,7 +228,6 @@ pub fn reference(root: &Path, spec: &JobSpec) -> Result<JobReference, String> {
     Ok(JobReference {
         id: spec.id.clone(),
         root,
-        log_path: spec.log_path.clone(),
     })
 }
 
@@ -278,6 +304,9 @@ pub fn supervise(directory: &Path) -> Result<(), String> {
 fn supervise_inner(directory: &Path) -> Result<(), String> {
     let spec_path = directory.join("job.json");
     let mut spec: JobSpec = read_json(&spec_path).map_err(io_error("read job specification"))?;
+    if spec.version != 1 || spec.command.is_empty() {
+        return Err("invalid job specification".to_owned());
+    }
     write_heartbeat(directory).map_err(io_error("write supervisor heartbeat"))?;
     let output = OpenOptions::new()
         .write(true)
@@ -298,7 +327,7 @@ fn supervise_inner(directory: &Path) -> Result<(), String> {
         .stderr(Stdio::from(error_output))
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("start job command {:?}: {error}", spec.command))?;
+        .map_err(|error| format!("start job command: {error}"))?;
     spec.supervisor_pid = Some(std::process::id());
     spec.child_pid = Some(child.id());
     spec.started_at_ms = Some(started_at_ms);
@@ -332,43 +361,44 @@ fn supervise_inner(directory: &Path) -> Result<(), String> {
 }
 
 pub fn snapshot(root: &Path, id: &str) -> Result<JobSnapshot, String> {
-    snapshot_at(root, id, now_ms())
+    snapshot_at(root, id, now_ms)
 }
 
-fn snapshot_at(root: &Path, id: &str, observed_at_ms: u64) -> Result<JobSnapshot, String> {
+fn snapshot_at(root: &Path, id: &str, clock: impl FnOnce() -> u64) -> Result<JobSnapshot, String> {
     let directory = checked_job_dir(root, id)?;
     let spec: JobSpec =
         read_json(&directory.join("job.json")).map_err(io_error("read job specification"))?;
+    if spec.version != 1 || spec.id != id || spec.command.is_empty() {
+        return Err("invalid job specification".to_owned());
+    }
+    // A published result takes precedence over heartbeat loss or corruption.
+    let heartbeat = read_heartbeat(&directory);
+    let observed_at_ms = clock();
     let result = match read_json::<JobResult>(&directory.join("result.json")) {
         Ok(result) => Some(result),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("read job result: {error}")),
     };
-    let heartbeat_at_ms = match fs::read_to_string(directory.join("heartbeat")) {
-        Ok(value) => Some(
-            value
-                .trim()
-                .parse::<u64>()
-                .map_err(|error| format!("parse job heartbeat: {error}"))?,
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("read job heartbeat: {error}")),
-    };
-    let state = if let Some(result) = &result {
-        if result.error.is_some() {
-            JobState::SupervisorFailed
-        } else {
-            JobState::Completed
-        }
+    let (state, heartbeat_at_ms) = if let Some(result) = &result {
+        let state = match result.outcome()? {
+            JobOutcome::Unknown => JobState::SupervisorFailed,
+            _ => JobState::Completed,
+        };
+        (state, heartbeat.ok().flatten())
     } else {
+        let heartbeat_at_ms = heartbeat?;
         let last_observed = heartbeat_at_ms.unwrap_or(spec.created_at_ms);
-        if observed_at_ms.saturating_sub(last_observed) > duration_ms(STALE_AFTER) {
+        let state = if (heartbeat_at_ms.is_none() && spec.started_at_ms.is_some())
+            || last_observed > observed_at_ms.saturating_add(duration_ms(HEARTBEAT_INTERVAL))
+            || observed_at_ms.saturating_sub(last_observed) > duration_ms(STALE_AFTER)
+        {
             JobState::Stale
         } else if heartbeat_at_ms.is_some() {
             JobState::Running
         } else {
             JobState::Starting
-        }
+        };
+        (state, heartbeat_at_ms)
     };
     Ok(JobSnapshot {
         id: spec.id,
@@ -382,6 +412,32 @@ fn snapshot_at(root: &Path, id: &str, observed_at_ms: u64) -> Result<JobSnapshot
         result,
         log_path: spec.log_path,
     })
+}
+
+fn read_heartbeat(directory: &Path) -> Result<Option<u64>, String> {
+    match fs::read_to_string(directory.join("heartbeat")) {
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|error| format!("parse job heartbeat: {error}")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read job heartbeat: {error}")),
+    }
+}
+
+pub(crate) fn observe(reference: &JobReference) -> Result<Option<JobOutcome>, String> {
+    let snapshot = snapshot(&reference.root, &reference.id)?;
+    if snapshot.state == JobState::Stale {
+        return Err("supervisor heartbeat lost".to_owned());
+    }
+    match snapshot.result {
+        Some(result) => match &result.error {
+            Some(error) => Err(format!("supervisor failed: {error}")),
+            None => result.outcome().map(Some),
+        },
+        None => Ok(None),
+    }
 }
 
 pub fn list(root: &Path) -> Result<Vec<JobSnapshot>, String> {
@@ -532,11 +588,9 @@ mod tests {
             vec!["true".to_owned()],
         )
         .unwrap();
-        let snapshot = snapshot_at(
-            &root.0,
-            &spec.id,
-            spec.created_at_ms + duration_ms(STALE_AFTER) + 1,
-        )
+        let snapshot = snapshot_at(&root.0, &spec.id, || {
+            spec.created_at_ms + duration_ms(STALE_AFTER) + 1
+        })
         .unwrap();
         assert_eq!(snapshot.state, JobState::Stale);
         assert!(snapshot.result.is_none());

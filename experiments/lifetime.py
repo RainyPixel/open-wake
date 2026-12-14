@@ -200,7 +200,7 @@ def state_visibility(sock, root, server, mode):
         }
         server.requests = []
 
-        def register():
+        def register(*, writable):
             cmd = shlex.join(
                 [
                     "env",
@@ -221,7 +221,14 @@ def state_visibility(sock, root, server, mode):
             )["turn"]["id"]
             owner.completed(thread, turn)
             assert server.method == ("exec" if mode else "exec_command")
-            assert tool_result(server)["exit_code"] == 0
+            result = tool_result(server)
+            if writable:
+                assert result["exit_code"] == 0
+            else:
+                assert (
+                    result["exit_code"] != 0
+                    and "Use native waiting" in result["output"]
+                )
             return subprocess.check_output(
                 [BINARY, "status", "--thread", thread, "--json"],
                 env=env,
@@ -230,14 +237,14 @@ def state_visibility(sock, root, server, mode):
                 timeout=5,
             )
 
-        assert "no condition" in register()
-        record = Path(fallback) / f"{thread}.json"
-        assert json.loads(record.read_text())["status"] == "armed"
+        assert json.loads(register(writable=False)) is None
+        assert not list(Path(fallback).iterdir())
         env["OPEN_WAKE_STATE_DIR"] = str(work / "shared")
-        visible = json.loads(register())
+        visible = json.loads(register(writable=True))
         assert visible["status"] == "armed" and visible["session_id"] == thread
-        assert visible["id"] != json.loads(record.read_text())["id"]
-        print("state: host missed the fallback wait and saw the explicit shared one")
+        print(
+            "state: inaccessible runtime rejected, explicit shared registration visible"
+        )
 
 
 def run(sock, root_pid, work, case, server, mode):

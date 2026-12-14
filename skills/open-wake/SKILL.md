@@ -7,10 +7,11 @@ description: Wait for durable CI, deployment or job results without repeated mod
 
 Choose who owns the work before launching it. Keep one active wait per session.
 Use `arm` and `run` only with a reviewed Stop hook that shares the tool's
-permissions and state directory. Otherwise use native waiting.
+permissions and state directory. Otherwise use native waiting. If registration fails, keep waiting natively
+without changing permissions or redirecting state.
 
 - For existing work, use a fast, read-only, idempotent check of the actual
-  job's terminal state. Exit 0 means ready. Every nonzero exit retries.
+  job's terminal state. Exit 0 means ready. Exit 1 retries. Exit 2 or higher fails.
   Include failures in the terminal check and print a concise outcome.
 
   ```console

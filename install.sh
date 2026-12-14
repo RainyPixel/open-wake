@@ -49,7 +49,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$scope" in
-    ""|project|user|global) ;;
+    ""|project|user) ;;
     *) echo "install.sh: --scope must be project or user" >&2; exit 2 ;;
 esac
 

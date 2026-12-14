@@ -50,15 +50,11 @@ enum Commands {
     /// Detached job supervisor entry point.
     #[command(hide = true)]
     Supervise(SuperviseArgs),
-    /// Predicate used by run to detect a terminal job state.
-    #[command(hide = true)]
-    JobReady(JobReadyArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ScopeArg {
     Project,
-    #[value(alias = "global")]
     User,
 }
 
@@ -73,7 +69,7 @@ impl From<ScopeArg> for InstallScope {
 
 #[derive(Debug, Args)]
 struct InstallArgs {
-    /// Install for this repository, or for the current user (`global` is an alias).
+    /// Install for this repository, or for the current user.
     #[arg(long, value_enum)]
     scope: ScopeArg,
 
@@ -160,7 +156,7 @@ struct ArmArgs {
     #[arg(long)]
     state_dir: Option<PathBuf>,
 
-    /// Read-only, idempotent predicate. Exit 0 means the condition is met.
+    /// Read-only, idempotent predicate. Exit 0 is ready, 1 pending, 2+ failed.
     #[arg(last = true, required = true)]
     predicate: Vec<String>,
 }
@@ -245,15 +241,6 @@ struct SuperviseArgs {
     job_path: PathBuf,
 }
 
-#[derive(Debug, Args)]
-struct JobReadyArgs {
-    #[arg(long)]
-    job_dir: PathBuf,
-
-    #[arg(long)]
-    job: String,
-}
-
 #[derive(Debug, Serialize)]
 struct RunReport {
     condition_id: String,
@@ -306,24 +293,16 @@ fn run(cli: Cli) -> Result<bool, String> {
                 args.command,
             )?;
             let job_reference = job::reference(&job_root, &spec)?;
-            let predicate = vec![
-                binary.display().to_string(),
-                "job-ready".to_owned(),
-                "--job-dir".to_owned(),
-                job_reference.root.display().to_string(),
-                "--job".to_owned(),
-                spec.id.clone(),
-            ];
             let condition = match arm(
                 &state_dir,
                 ArmRequest {
                     session_id,
                     label: args.label,
                     cwd,
-                    command: predicate,
+                    command: Vec::new(),
                     timeout: args.timeout,
                     poll_every: Duration::from_secs(1),
-                    check_timeout: Duration::from_secs(5),
+                    check_timeout: Duration::ZERO,
                     checkpoint_every: args.checkpoint_every,
                     job: Some(job_reference.clone()),
                 },
@@ -445,7 +424,11 @@ fn run(cli: Cli) -> Result<bool, String> {
             let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
             let session_id = current_session_id(args.thread)?;
             let Some(snapshot) = inspect_condition(&state_dir, &session_id)? else {
-                println!("no condition for Codex session {session_id}");
+                if args.json {
+                    println!("null");
+                } else {
+                    println!("no condition for Codex session {session_id}");
+                }
                 return Ok(true);
             };
             let condition = snapshot.condition;
@@ -469,15 +452,19 @@ fn run(cli: Cli) -> Result<bool, String> {
                 );
             } else {
                 println!(
-                    "{}: {:?}, watcher: {:?}, phase: {:?}, turn: {:?}, attempts: {}, last exit: {:?}",
+                    "{}: {:?}, watcher: {:?}, phase: {:?}, turn: {:?}, attempts: {}",
                     condition.label.as_deref().unwrap_or(&condition.id),
                     condition.status,
                     snapshot.watcher.state,
                     snapshot.watcher.phase,
                     snapshot.watcher.turn_id,
                     condition.attempts,
-                    condition.last_exit_code
                 );
+                if let Some(outcome) = condition.job_outcome {
+                    println!("recorded job outcome: {outcome}");
+                } else if condition.job.is_none() {
+                    println!("last predicate exit: {:?}", condition.last_exit_code);
+                }
                 if let Some(error) = snapshot.watcher.lease_error.as_ref() {
                     println!("watcher lease: {error}");
                 }
@@ -610,11 +597,6 @@ fn run(cli: Cli) -> Result<bool, String> {
         }
         Commands::Supervise(args) => {
             job::supervise(&args.job_path)?;
-        }
-        Commands::JobReady(args) => {
-            let snapshot = job::snapshot(&args.job_dir, &args.job)?;
-            println!("{}", snapshot.summary());
-            return Ok(snapshot.is_ready());
         }
     }
     Ok(true)

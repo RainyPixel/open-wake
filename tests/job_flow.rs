@@ -235,8 +235,8 @@ fn run_survives_the_launcher_and_checkpoints_without_restarting() {
 
     let completed = stop_hook(&state, "job-flow");
     let reason = completed["reason"].as_str().unwrap();
-    assert!(reason.contains("condition met"));
     assert!(reason.contains("exit code 7"));
+    assert!(!reason.contains("job-ready"));
     assert_eq!(fs::read_to_string(&starts).unwrap(), "start\n");
     assert_eq!(fs::read_to_string(&log_path).unwrap(), "done\n");
 
@@ -256,6 +256,11 @@ fn run_survives_the_launcher_and_checkpoints_without_restarting() {
     assert_eq!(status["checkpoints"], 1);
     assert_eq!(status["job_status"]["state"], "completed");
     assert_eq!(status["job_status"]["result"]["exit_code"], 7);
+    assert_eq!(status["job_outcome"], json!({"exit_code": 7}));
+    assert!(status["last_exit_code"].is_null());
+    assert!(status.get("command").is_none());
+    assert_eq!(reason.matches(job_id).count(), 1);
+    assert!(!reason.contains(log_path.to_str().unwrap()));
 }
 
 #[test]
@@ -269,11 +274,29 @@ fn recorded_job_completion_takes_precedence_over_a_late_deadline_check() {
         .join("result.json");
     wait_for_file(&result);
 
-    let completed = stop_hook(&state, "late-result");
-    let reason = completed["reason"].as_str().unwrap();
-    assert!(reason.contains("condition met"));
-    assert!(reason.contains("exit code 7"));
-    assert!(!reason.contains("deadline reached"));
+    let event = open_wake::StopHookInput {
+        session_id: "late-result".into(),
+        turn_id: Some("interrupted".into()),
+        hook_event_name: "Stop".into(),
+    };
+    let pending = open_wake::handle_stop_hook(&state, &event).unwrap();
+    let reason = open_wake::hook_output(pending);
+    assert!(reason["reason"].as_str().unwrap().contains("exit code 7"));
+    assert!(
+        !reason["reason"]
+            .as_str()
+            .unwrap()
+            .contains("deadline reached")
+    );
+
+    // Recovery must use the recorded outcome even if the original result disappears.
+    fs::remove_file(state.join(".late-result.owner.json")).unwrap();
+    fs::remove_file(result).unwrap();
+    assert_eq!(stop_hook(&state, "late-result"), reason);
+    let status = status_json(&state, "late-result");
+    assert_eq!(status["attempts"], 1);
+    assert_eq!(status["job_outcome"], json!({"exit_code": 7}));
+    assert_eq!(stop_hook(&state, "late-result"), json!({}));
 }
 
 #[test]
@@ -439,11 +462,16 @@ fn a_hook_that_loses_a_stale_lease_cannot_overwrite_the_recovery_hook() {
         .as_millis() as u64
         - 30_000;
     let stale_lease = json!({
-        "version": 1,
+        "version": 2,
         "condition_id": condition_id,
         "owner_id": "old-owner",
         "pid": 999_999,
-        "heartbeat_at_ms": heartbeat
+        "heartbeat_at_ms": heartbeat,
+        "phase": "checking",
+        "started_at_ms": heartbeat,
+        "phase_at_ms": heartbeat,
+        "parent_pid": 1,
+        "process_group_id": 999_999
     });
     fs::write(
         state.join(".lease-takeover.owner.json"),
@@ -637,6 +665,14 @@ fn status_preserves_condition_evidence_when_job_state_is_missing() {
             .unwrap()
             .contains("job specification")
     );
+    let wake = stop_hook(&state, "missing-job");
+    assert_eq!(wake["decision"], "block");
+    assert!(wake["reason"].as_str().unwrap().contains("outcome unknown"));
+    let status = status_json(&state, "missing-job");
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["job_outcome"], "unknown");
+    assert_eq!(status["attempts"], 1);
+    assert_eq!(stop_hook(&state, "missing-job"), json!({}));
 }
 
 #[test]
@@ -722,4 +758,161 @@ fn supervisor_launch_failure_cancels_the_armed_condition() {
     let status = status_json(&state, "launch-failure");
     assert_eq!(status["status"], "cancelled");
     assert_eq!(status["job_status"]["state"], "supervisor_failed");
+}
+
+#[test]
+fn direct_job_wait_reports_a_signal_without_the_original_working_directory() {
+    let workspace = TestDir::new();
+    let state = workspace.as_ref().join("state");
+    let jobs = workspace.as_ref().join("jobs");
+    let cwd = workspace.as_ref().join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let launch = successful_json(
+        Command::new(binary())
+            .current_dir(&cwd)
+            .args(["run", "--thread", "signal", "--state-dir"])
+            .arg(&state)
+            .arg("--job-dir")
+            .arg(&jobs)
+            .args([
+                "--timeout",
+                "5s",
+                "--json",
+                "--",
+                "sh",
+                "-c",
+                "kill -TERM $$",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let directory = jobs.join(launch["job_id"].as_str().unwrap());
+    wait_for_file(&directory.join("result.json"));
+    fs::remove_dir(cwd).unwrap();
+    fs::write(directory.join("heartbeat"), b"broken").unwrap();
+    let response = stop_hook(&state, "signal");
+    let reason = response["reason"].as_str().unwrap();
+    assert!(reason.contains("signal 15"), "{reason}");
+    assert!(!reason.contains("exit code"));
+    let status = status_json(&state, "signal");
+    assert_eq!(status["status"], "succeeded");
+    assert_eq!(status["job_outcome"], json!({"signal": libc::SIGTERM}));
+    assert_eq!(status["job_status"]["result"]["signal"], libc::SIGTERM);
+}
+
+#[test]
+fn invalid_result_wakes_with_unknown_outcome_without_retrying() {
+    let workspace = TestDir::new();
+    let state = workspace.as_ref().join("state");
+    let jobs = workspace.as_ref().join("jobs");
+    let launch = run_json(&state, &jobs, "corrupt", "5s", "exit 0");
+    let result = jobs
+        .join(launch["job_id"].as_str().unwrap())
+        .join("result.json");
+    wait_for_file(&result);
+    let mut invalid: Value = serde_json::from_slice(&fs::read(&result).unwrap()).unwrap();
+    invalid["signal"] = 15.into();
+    fs::write(result, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    let response = stop_hook(&state, "corrupt");
+    let reason = response["reason"].as_str().unwrap();
+    assert!(reason.contains("outcome unknown"), "{reason}");
+    let status = status_json(&state, "corrupt");
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["job_outcome"], "unknown");
+    assert_eq!(status["attempts"], 1);
+    assert!(
+        status["job_error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid job result")
+    );
+}
+
+#[test]
+fn lost_supervisor_wakes_without_claiming_the_child_stopped() {
+    let workspace = TestDir::new();
+    let state = workspace.as_ref().join("state");
+    let jobs = workspace.as_ref().join("jobs");
+    let spec = open_wake::job::prepare(
+        &jobs,
+        "lost".into(),
+        None,
+        workspace.as_ref().to_owned(),
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "touch started; i=0; until test -f release; do i=$((i+1)); test \"$i\" -lt 100 || exit 99; sleep .05; done; touch finished".into(),
+        ],
+    )
+    .unwrap();
+    let directory = jobs.join(&spec.id);
+    open_wake::arm(
+        &state,
+        open_wake::ArmRequest {
+            session_id: spec.session_id.clone(),
+            label: None,
+            cwd: spec.cwd.clone(),
+            command: Vec::new(),
+            timeout: Duration::from_secs(10),
+            poll_every: Duration::from_millis(100),
+            check_timeout: Duration::ZERO,
+            checkpoint_every: None,
+            job: Some(open_wake::job::reference(&jobs, &spec).unwrap()),
+        },
+    )
+    .unwrap();
+    let mut supervisor = Command::new(binary())
+        .args(["supervise", "--job-path"])
+        .arg(&directory)
+        .spawn()
+        .unwrap();
+    wait_for_file(&workspace.as_ref().join("started"));
+    supervisor.kill().unwrap();
+    supervisor.wait().unwrap();
+    // Age the last heartbeat deterministically after the supervisor is gone.
+    fs::write(directory.join("heartbeat"), b"0").unwrap();
+    let wake = stop_hook(&state, "lost");
+    let reason = wake["reason"].as_str().unwrap();
+    assert!(reason.contains("outcome unknown"), "{reason}");
+    assert!(reason.contains("may still be running"), "{reason}");
+    let status = status_json(&state, "lost");
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["job_status"]["state"], "stale");
+    assert_eq!(status["job_outcome"], "unknown");
+    assert_eq!(status["attempts"], 1);
+    fs::write(workspace.as_ref().join("release"), b"").unwrap();
+    wait_for_file(&workspace.as_ref().join("finished"));
+    assert!(!directory.join("result.json").exists());
+}
+
+#[test]
+fn a_job_timeout_leaves_the_command_running_and_preserves_the_wait_status() {
+    let workspace = TestDir::new();
+    let state = workspace.as_ref().join("state");
+    let jobs = workspace.as_ref().join("jobs");
+    let release = workspace.as_ref().join("release");
+    let script = format!(
+        "i=0; until test -f '{}'; do i=$((i+1)); test \"$i\" -lt 100 || exit 99; sleep .05; done; exit 42",
+        release.display()
+    );
+    let launch = run_json(&state, &jobs, "timeout", "100ms", &script);
+    let result = jobs
+        .join(launch["job_id"].as_str().unwrap())
+        .join("result.json");
+    let wake = stop_hook(&state, "timeout");
+    assert_eq!(wake["decision"], "block");
+    assert!(
+        wake["reason"]
+            .as_str()
+            .unwrap()
+            .contains("may still be running")
+    );
+    assert!(!result.exists());
+    fs::write(release, b"").unwrap();
+    wait_for_file(&result);
+    let status = status_json(&state, "timeout");
+    assert_eq!(status["status"], "timed_out");
+    assert!(status.get("job_outcome").is_none());
+    assert_eq!(status["job_status"]["result"]["exit_code"], 42);
+    assert_eq!(stop_hook(&state, "timeout"), json!({}));
 }

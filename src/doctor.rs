@@ -115,7 +115,7 @@ fn inspect_state_directory(state_dir: &Path, report: &mut DoctorReport) {
             )
         },
         fix: (!usable).then(|| {
-            "choose a writable directory with OPEN_WAKE_STATE_DIR or --state-dir".to_owned()
+            "use native waiting unless the tool and Stop hook share a private writable directory and permissions".to_owned()
         }),
     });
 }
@@ -142,41 +142,6 @@ fn inspect_condition_at(
                 report,
             );
         }
-        Ok(Some(snapshot))
-            if matches!(snapshot.condition.status, ConditionStatus::CancelRequested)
-                || (snapshot.condition.status == ConditionStatus::Cancelled
-                    && snapshot.condition.resolved_at_ms.is_none()) =>
-        {
-            let condition = snapshot.condition;
-            let elapsed_ms = observed_at_ms.saturating_sub(condition.created_at_ms);
-            let missed_hook = elapsed_ms >= condition.timeout_ms && condition.attempts == 0;
-            report.push(DoctorCheck {
-                name: "legacy_cancellation".to_owned(),
-                status: if missed_hook {
-                    CheckStatus::Fail
-                } else {
-                    CheckStatus::Warn
-                },
-                detail: if missed_hook {
-                    format!(
-                        "legacy cancellation {} passed its deadline with zero attempts; Codex did not invoke the Stop hook",
-                        condition.id
-                    )
-                } else {
-                    format!(
-                        "condition {} has a legacy incomplete cancellation record",
-                        condition.id
-                    )
-                },
-                fix: Some(if missed_hook {
-                    "run `open-wake cancel` to normalize this terminal record, then open `/hooks`, verify and trust the exact command, and restart Codex before arming another condition"
-                        .to_owned()
-                } else {
-                    "run `open-wake cancel` to normalize the terminal cancellation record"
-                        .to_owned()
-                }),
-            });
-        }
         Ok(_) => {}
         Err(error) => report.push(DoctorCheck {
             name: "active_condition".to_owned(),
@@ -193,6 +158,25 @@ fn inspect_active_condition(
     observed_at_ms: u64,
     report: &mut DoctorReport,
 ) {
+    if watcher.state == WatcherState::Invalid {
+        report.push(DoctorCheck {
+            name: "active_condition".to_owned(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "cannot recover condition {}: {}",
+                condition.id,
+                watcher
+                    .lease_error
+                    .as_deref()
+                    .unwrap_or("invalid hook lease")
+            ),
+            fix: Some(
+                "inspect the hook owner and saved result before cancelling or replacing the wait"
+                    .to_owned(),
+            ),
+        });
+        return;
+    }
     let elapsed_ms = observed_at_ms.saturating_sub(condition.created_at_ms);
     let expired = elapsed_ms >= condition.timeout_ms;
     let job_observation = condition
@@ -210,8 +194,6 @@ fn inspect_active_condition(
     let never_observed = condition.attempts == 0 && (expired || unobserved_ready_job);
     let stale_watcher =
         condition.status == ConditionStatus::Waiting && watcher.state == WatcherState::Stale;
-    let legacy_watcher = condition.status == ConditionStatus::Waiting
-        && watcher.state == WatcherState::LegacyUnknown;
     let hard_failure = expired || unobserved_ready_job || job_error.is_some();
     let fix = if job_error.is_some() {
         Some(
@@ -236,7 +218,7 @@ fn inspect_active_condition(
         name: "active_condition".to_owned(),
         status: if hard_failure {
             CheckStatus::Fail
-        } else if stale_watcher || legacy_watcher {
+        } else if stale_watcher {
             CheckStatus::Warn
         } else {
             CheckStatus::Pass
@@ -683,7 +665,11 @@ mod tests {
                 session_id: session_id.to_owned(),
                 label: Some("acceptance".to_owned()),
                 cwd: workspace.as_ref().to_owned(),
-                command: vec!["true".to_owned()],
+                command: if job.is_some() {
+                    vec![]
+                } else {
+                    vec!["true".to_owned()]
+                },
                 timeout,
                 poll_every: Duration::from_millis(50),
                 check_timeout: Duration::from_millis(50),
@@ -805,7 +791,12 @@ mod tests {
 
         let heartbeat = condition.created_at_ms + 1;
         let lease = serde_json::json!({
-            "version": 1,
+            "version": 2,
+        "phase": "checking",
+        "started_at_ms": 1,
+        "phase_at_ms": 1,
+        "parent_pid": 1,
+        "process_group_id": 1,
             "condition_id": condition.id,
             "owner_id": "interrupted-hook",
             "pid": 999999,
@@ -883,32 +874,42 @@ mod tests {
     }
 
     #[test]
-    fn expired_legacy_cancellation_preserves_the_missing_hook_diagnostic() {
+    fn unsupported_lease_is_not_recoverable_by_another_stop() {
         let workspace = DoctorDir::new().unwrap();
-        let condition =
-            arm_test_condition(&workspace, "legacy-thread", Duration::from_secs(1), None);
-        let path = workspace.as_ref().join("legacy-thread.json");
+        let condition = arm_test_condition(&workspace, "thread", Duration::from_secs(60), None);
+        let path = workspace.as_ref().join("thread.json");
         let mut record: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        record["status"] = "cancel_requested".into();
-        fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-
+        record["status"] = "waiting".into();
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let lease = serde_json::json!({"version":1,"condition_id":condition.id,"owner_id":"old","pid":123,"heartbeat_at_ms":1});
+        fs::write(
+            workspace.as_ref().join(".thread.owner.json"),
+            serde_json::to_vec(&lease).unwrap(),
+        )
+        .unwrap();
         let mut report = DoctorReport::new();
         inspect_condition_at(
             workspace.as_ref(),
-            "legacy-thread",
-            condition.created_at_ms + condition.timeout_ms,
+            "thread",
+            condition.created_at_ms,
             &mut report,
         );
-
-        let check = report
-            .checks
-            .iter()
-            .find(|check| check.name == "legacy_cancellation")
-            .unwrap();
-        assert_eq!(check.status, CheckStatus::Fail);
-        assert!(check.detail.contains("zero attempts"));
-        assert!(check.fix.as_deref().unwrap().contains("open-wake cancel"));
         assert!(!report.ok);
+        assert!(
+            report.checks[0]
+                .detail
+                .contains("unsupported hook lease version")
+        );
+        let event = StopHookInput {
+            session_id: "thread".into(),
+            turn_id: None,
+            hook_event_name: "Stop".into(),
+        };
+        assert!(
+            handle_stop_hook(workspace.as_ref(), &event)
+                .unwrap_err()
+                .contains("unsupported hook lease version")
+        );
     }
 }
