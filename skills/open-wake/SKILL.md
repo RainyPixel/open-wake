@@ -7,8 +7,8 @@ description: Wait for durable CI, deployment or job results without repeated mod
 
 Choose who owns the work before launching it. Keep one active wait per session.
 Use `arm` and `run` only with a reviewed Stop hook that shares the tool's
-permissions and state directory. Otherwise use native waiting. If registration fails, keep waiting natively
-without changing permissions or redirecting state.
+permissions and state directory. If registration fails, check the job owner and use
+native waiting without changing permissions or redirecting state.
 
 - For existing work, use a fast, read-only, idempotent check of the actual
   job's terminal state. Exit 0 means ready. Exit 1 retries. Exit 2 or higher fails.
@@ -28,7 +28,11 @@ without changing permissions or redirecting state.
   open-wake run --timeout 1h -- COMMAND
   ```
 
-After successful `run` or `arm`, report the wait and deadline, then finish the
+For a known job, use `open-wake attach JOB_ID` after a timeout or cancellation.
+Use `open-wake jobs --active` to find live jobs. Never launch another copy
+to recover a wait. If attach reports a known outcome, use it immediately.
+
+After registering a wait, report the wait and deadline, then finish the
 turn immediately. Do not poll or sleep. Add `--checkpoint-every` only for
 requested progress reports. At a checkpoint the same wait remains active.
 

@@ -2,7 +2,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use open_wake::doctor::{CheckStatus, DoctorReport, doctor};
 use open_wake::job::{self, JobSnapshot};
 use open_wake::setup::{ChangeKind, InstallScope, SetupReport, SetupTarget, setup, uninstall};
-use open_wake::update::{UpdateReport, check_for_update, install_release};
 use open_wake::{
     ArmRequest, Condition, DeliveryStatus, HookResult, StopHookInput, arm, cancel,
     cancel_if_current, current_session_id, default_state_dir, deliver_hook_notification,
@@ -10,7 +9,7 @@ use open_wake::{
 };
 use serde::Serialize;
 use std::env;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -33,6 +32,10 @@ enum Commands {
     Hook(StateArgs),
     /// Show the condition for a Codex session.
     Status(SessionArgs),
+    /// List supervised jobs and their latest known outcomes.
+    Jobs(JobsArgs),
+    /// Resume observation of a job without launching its command again.
+    Attach(AttachArgs),
     /// Print the absolute combined stdout/stderr log path for a supervised job.
     Logs(LogsArgs),
     /// Cancel the condition immediately without stopping an attached job.
@@ -43,8 +46,8 @@ enum Commands {
     Doctor(DoctorArgs),
     /// Remove only files and hook entries managed by open-wake.
     Uninstall(InstallArgs),
-    /// Check for a new GitHub release and optionally replace this executable.
-    Update(UpdateArgs),
+    /// Remove completed job records and logs older than a specified age.
+    Gc(GcArgs),
     /// Print the Codex hooks.json fragment for this executable.
     HookConfig,
     /// Detached job supervisor entry point.
@@ -110,22 +113,27 @@ struct DoctorArgs {
 }
 
 #[derive(Debug, Args)]
-struct UpdateArgs {
-    /// Only report whether a newer release exists.
+struct GcArgs {
+    /// Minimum time since command completion, such as 30d.
+    #[arg(long, value_parser = parse_duration)]
+    older_than: Duration,
+    /// Report eligible jobs and bytes without deleting anything.
     #[arg(long)]
-    check: bool,
-
-    /// Install without an interactive confirmation.
+    dry_run: bool,
     #[arg(long)]
-    yes: bool,
-
-    /// Emit a machine-readable check report.
-    #[arg(long, requires = "check")]
+    job_dir: Option<PathBuf>,
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    #[arg(long)]
     json: bool,
 }
 
 #[derive(Debug, Args)]
 struct ArmArgs {
+    /// Emit a registration receipt without the predicate command.
+    #[arg(long)]
+    json: bool,
+
     /// Human-readable name included in the continuation prompt.
     #[arg(long)]
     label: Option<String>,
@@ -213,9 +221,45 @@ struct SessionArgs {
     #[arg(long)]
     state_dir: Option<PathBuf>,
 
-    /// Emit the complete machine-readable condition.
+    /// Emit a machine-readable report.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct JobsArgs {
+    /// List only starting or running jobs.
+    #[arg(long)]
+    active: bool,
+
+    /// Override the persistent supervised-job directory.
+    #[arg(long)]
+    job_dir: Option<PathBuf>,
+
+    /// Emit a JSON array, including unavailable records unless filtered.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct AttachArgs {
+    /// ID of a supervised job returned by run or jobs.
+    job_id: String,
+
+    /// Deadline for a new wait. Existing waits keep their original deadline.
+    #[arg(long, default_value = "1h", value_parser = parse_duration)]
+    timeout: Duration,
+
+    /// Request progress checkpoints for a new wait.
+    #[arg(long, value_parser = parse_duration)]
+    checkpoint_every: Option<Duration>,
+
+    /// Override the persistent supervised-job directory.
+    #[arg(long)]
+    job_dir: Option<PathBuf>,
+
+    #[command(flatten)]
+    session: SessionArgs,
 }
 
 #[derive(Debug, Args)]
@@ -287,6 +331,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 .map_err(|error| format!("resolve current executable: {error}"))?;
             let spec = job::prepare(
                 &job_root,
+                &state_dir,
                 session_id.clone(),
                 args.label.clone(),
                 cwd.clone(),
@@ -294,7 +339,7 @@ fn run(cli: Cli) -> Result<bool, String> {
             )?;
             let job_reference = job::reference(&job_root, &spec)?;
             let condition = match arm(
-                &state_dir,
+                &spec.state_dir,
                 ArmRequest {
                     session_id,
                     label: args.label,
@@ -318,7 +363,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 Ok(pid) => pid,
                 Err(error) => {
                     let mut recovery = Vec::new();
-                    match cancel_if_current(&state_dir, &condition.session_id, &condition.id) {
+                    match cancel_if_current(&spec.state_dir, &condition.session_id, &condition.id) {
                         Ok(Some(_)) => {
                             recovery.push(format!("cancelled condition {}", condition.id))
                         }
@@ -386,6 +431,19 @@ fn run(cli: Cli) -> Result<bool, String> {
                     job: None,
                 },
             )?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "condition_id": condition.id,
+                        "timeout_ms": condition.timeout_ms,
+                        "poll_every_ms": condition.poll_every_ms,
+                        "check_timeout_ms": condition.check_timeout_ms,
+                        "checkpoint_every_ms": condition.checkpoint_every_ms,
+                    })
+                );
+                return Ok(true);
+            }
             println!(
                 "armed condition {} ({}) for {}; {}; finish the Codex turn to wait",
                 condition.id,
@@ -476,6 +534,75 @@ fn run(cli: Cli) -> Result<bool, String> {
                 }
             }
         }
+        Commands::Jobs(args) => {
+            let root = args.job_dir.unwrap_or_else(job::default_job_root);
+            let mut entries = job::list(&root)?;
+            if args.active {
+                entries.retain(|entry| match entry {
+                    job::JobEntry::Available(snapshot) => !snapshot.is_ready(),
+                    job::JobEntry::Unavailable { id, error, .. } => {
+                        eprintln!("open-wake: skipped unavailable job {id}: {error}");
+                        false
+                    }
+                });
+            }
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&entries)
+                        .map_err(|error| format!("serialize jobs: {error}"))?
+                );
+            } else {
+                for entry in entries {
+                    match entry {
+                        job::JobEntry::Available(job) => println!("{}", job.summary()),
+                        job::JobEntry::Unavailable { id, error, .. } => {
+                            println!("job `{id}` unavailable: {error}");
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Attach(args) => {
+            use open_wake::AttachAction;
+            let root = args.job_dir.unwrap_or_else(job::default_job_root);
+            let state_dir = args.session.state_dir.unwrap_or_else(default_state_dir);
+            let report = open_wake::attach(
+                &root,
+                &state_dir,
+                &args.job_id,
+                current_session_id(args.session.thread)?,
+                args.timeout,
+                args.checkpoint_every,
+            )?;
+            if report.action == AttachAction::Armed {
+                warn_frequent_checkpoint(args.checkpoint_every);
+            }
+            if args.session.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|error| format!("serialize attachment: {error}"))?
+                );
+            } else {
+                println!("{}", report.job_status.summary());
+                match report.action {
+                    AttachAction::Armed => println!(
+                        "armed a new wait for {}; {}; finish the Codex turn to wait",
+                        humantime::format_duration(args.timeout),
+                        checkpoint_note(args.checkpoint_every)
+                    ),
+                    AttachAction::AlreadyActive => println!(
+                        "already waiting for this job; deadline unchanged; finish the Codex turn to wait"
+                    ),
+                    AttachAction::Completed => {}
+                    AttachAction::Unknown => {
+                        println!("outcome unknown; verify the job before relaunching")
+                    }
+                }
+            }
+            return Ok(report.action != AttachAction::Unknown);
+        }
         Commands::Logs(args) => {
             let (root, id) = if let Some(id) = args.job {
                 (args.job_dir.unwrap_or_else(job::default_job_root), id)
@@ -515,6 +642,13 @@ fn run(cli: Cli) -> Result<bool, String> {
             let target = resolve_target(args.scope, args.project_dir.as_deref())?;
             let report = setup(&target, args.dry_run)?;
             print_setup_report(&report, args.json)?;
+            if report
+                .changes
+                .iter()
+                .any(|change| change.action == ChangeKind::RetainedModified)
+            {
+                return Ok(false);
+            }
             if !args.dry_run && !args.json {
                 println!(
                     "next: restart Codex, then open `/hooks`, verify the hook is enabled, review the command, and trust it if requested"
@@ -552,39 +686,34 @@ fn run(cli: Cli) -> Result<bool, String> {
                 .iter()
                 .any(|change| change.action == ChangeKind::RetainedModified));
         }
-        Commands::Update(args) => {
-            let (report, release) = check_for_update()?;
-            print_update_report(&report, args.json)?;
-            if args.check || !report.update_available {
-                return Ok(true);
-            }
-            if !args.yes {
-                if !io::stdin().is_terminal() {
-                    return Err(
-                        "an update is available; rerun `open-wake update --yes` to install it"
-                            .to_owned(),
-                    );
+        Commands::Gc(args) => {
+            let report = open_wake::history::collect(
+                &args.job_dir.unwrap_or_else(job::default_job_root),
+                &args.state_dir.unwrap_or_else(default_state_dir),
+                args.older_than,
+                args.dry_run,
+            )?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+                );
+            } else {
+                let action = if report.dry_run {
+                    "would remove"
+                } else {
+                    "removed"
+                };
+                println!(
+                    "{action} {} jobs ({} bytes), skipped {}",
+                    report.jobs.len(),
+                    report.bytes,
+                    report.skipped
+                );
+                for id in report.jobs {
+                    println!("{id}");
                 }
-                print!("Install open-wake {} now? [y/N] ", report.latest);
-                io::stdout()
-                    .flush()
-                    .map_err(|error| format!("flush update prompt: {error}"))?;
-                let mut answer = String::new();
-                io::stdin()
-                    .read_line(&mut answer)
-                    .map_err(|error| format!("read update confirmation: {error}"))?;
-                if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
-                    println!("update cancelled");
-                    return Ok(true);
-                }
             }
-            let executable = env::current_exe()
-                .map_err(|error| format!("resolve current executable: {error}"))?;
-            install_release(&release, &executable)?;
-            println!(
-                "updated open-wake to {}; run `open-wake doctor` and refresh each installed scope with `open-wake setup --scope ...`",
-                report.latest
-            );
         }
         Commands::HookConfig => {
             let binary = env::current_exe()
@@ -751,26 +880,5 @@ fn print_doctor_report(report: &DoctorReport, json: bool) -> Result<(), String> 
         "healthy"
     };
     println!("doctor: {summary}");
-    Ok(())
-}
-
-fn print_update_report(report: &UpdateReport, json: bool) -> Result<(), String> {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(report)
-                .map_err(|error| format!("serialize update report: {error}"))?
-        );
-    } else if report.update_available {
-        println!(
-            "update available: {} -> {} ({})",
-            report.current, report.latest, report.release_url
-        );
-    } else {
-        println!(
-            "open-wake {} is current (latest release: {})",
-            report.current, report.latest
-        );
-    }
     Ok(())
 }

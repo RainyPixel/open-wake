@@ -15,10 +15,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod doctor;
+pub mod history;
 pub mod job;
 pub mod setup;
 pub(crate) mod state;
-pub mod update;
 
 pub const HOOK_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const MAX_CONDITION_TIMEOUT: Duration = Duration::from_secs(HOOK_TIMEOUT_SECONDS - 60);
@@ -352,23 +352,148 @@ pub fn current_session_id(explicit: Option<String>) -> Result<String, String> {
         })
 }
 
-pub fn arm(state_dir: &Path, request: ArmRequest) -> Result<Condition, String> {
-    validate_request(&request)?;
-    let _lock = lock_condition(state_dir, &request.session_id)?;
-    let path = condition_path(state_dir, &request.session_id);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachAction {
+    Armed,
+    AlreadyActive,
+    Completed,
+    Unknown,
+}
 
-    match read_condition(&path) {
-        Ok(existing) if existing.status.is_active() => {
+#[derive(Debug, Serialize)]
+pub struct Attachment {
+    pub action: AttachAction,
+    pub job_status: job::JobSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_every_ms: Option<u64>,
+}
+
+pub fn attach(
+    root: &Path,
+    state_dir: &Path,
+    id: &str,
+    session_id: String,
+    timeout: Duration,
+    checkpoint_every: Option<Duration>,
+) -> Result<Attachment, String> {
+    let root = root.canonicalize().map_err(io_error("resolve job root"))?;
+    let _history = job::lock_history(&root)?;
+    let mut snapshot = job::snapshot(&root, id)?;
+    let reference = JobReference {
+        root,
+        id: id.to_owned(),
+    };
+    let same_job = |condition: &Condition| {
+        condition.status.is_active()
+            && condition
+                .job
+                .as_ref()
+                .is_some_and(|job| job.id == reference.id && job.root == reference.root)
+    };
+    let (action, wait) = if snapshot.is_ready() {
+        // A known result never needs a writable runtime directory.
+        let existing = status(state_dir, &session_id)
+            .ok()
+            .flatten()
+            .filter(same_job);
+        (terminal_action(&snapshot), existing)
+    } else {
+        let state_dir = job::canonical_state_dir(state_dir)?;
+        if state_dir != snapshot.state_dir {
             return Err(format!(
-                "condition {} is already active for this Codex session (status: {:?})",
-                existing.id, existing.status
+                "use the job's original state directory {}",
+                snapshot.state_dir.display()
             ));
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("read existing condition: {error}")),
-    }
+        let _session = lock_condition(&state_dir, &session_id)?;
+        let existing = active_wait(&state_dir, &session_id)?;
+        // The job may have finished while waiting for the session lock.
+        snapshot = job::snapshot(&reference.root, id)?;
+        if snapshot.is_ready() {
+            (terminal_action(&snapshot), existing.filter(same_job))
+        } else if let Some(wait) = existing {
+            if !same_job(&wait) {
+                return Err(active_wait_error(&wait));
+            }
+            (AttachAction::AlreadyActive, Some(wait))
+        } else if snapshot.state == job::JobState::Starting {
+            return Err(
+                "job startup is unconfirmed. Retry attach after supervisor acknowledgement".into(),
+            );
+        } else {
+            let request = ArmRequest {
+                session_id,
+                label: snapshot.label.clone(),
+                cwd: env::current_dir().map_err(io_error("read current directory"))?,
+                command: Vec::new(),
+                timeout,
+                poll_every: Duration::from_secs(1),
+                check_timeout: Duration::ZERO,
+                checkpoint_every,
+                job: Some(reference),
+            };
+            validate_request(&request)?;
+            (
+                AttachAction::Armed,
+                Some(write_new_wait(&state_dir, request)?),
+            )
+        }
+    };
+    Ok(Attachment {
+        action,
+        job_status: snapshot,
+        condition_id: wait.as_ref().map(|condition| condition.id.clone()),
+        timeout_ms: wait.as_ref().map(|condition| condition.timeout_ms),
+        checkpoint_every_ms: wait.and_then(|condition| condition.checkpoint_every_ms),
+    })
+}
 
+fn terminal_action(snapshot: &job::JobSnapshot) -> AttachAction {
+    if snapshot.state == job::JobState::Completed {
+        AttachAction::Completed
+    } else {
+        AttachAction::Unknown
+    }
+}
+
+fn active_wait(state_dir: &Path, session_id: &str) -> Result<Option<Condition>, String> {
+    match read_condition(&condition_path(state_dir, session_id)) {
+        Ok(condition) if condition.status.is_active() => Ok(Some(condition)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read existing condition: {error}")),
+    }
+}
+
+fn active_wait_error(existing: &Condition) -> String {
+    format!(
+        "condition {} is already active for this Codex session (status: {:?})",
+        existing.id, existing.status
+    )
+}
+
+pub fn arm(state_dir: &Path, request: ArmRequest) -> Result<Condition, String> {
+    validate_request(&request)?;
+    let _history = request
+        .job
+        .as_ref()
+        .map(|reference| job::lock_initial_wait(reference, state_dir, &request.session_id))
+        .transpose()?;
+    let _lock = lock_condition(state_dir, &request.session_id)?;
+    if let Some(existing) = active_wait(state_dir, &request.session_id)? {
+        return Err(active_wait_error(&existing));
+    }
+    write_new_wait(state_dir, request)
+}
+
+// Caller holds the session lock and has checked for conflicting waits.
+fn write_new_wait(state_dir: &Path, request: ArmRequest) -> Result<Condition, String> {
+    let path = condition_path(state_dir, &request.session_id);
     let created_at_ms = now_ms();
     let checkpoint_every_ms = request.checkpoint_every.map(duration_ms);
     let condition = Condition {
@@ -1222,13 +1347,17 @@ fn lock_condition(state_dir: &Path, session_id: &str) -> Result<File, String> {
         .mode(0o600)
         .open(&lock_path)
         .map_err(io_error("open condition lock"))?;
+    lock_exclusive(lock)
+}
+
+fn lock_exclusive(lock: File) -> Result<File, String> {
     loop {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
             return Ok(lock);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
-            return Err(format!("lock condition: {error}"));
+            return Err(format!("acquire lock: {error}"));
         }
     }
 }
@@ -1399,7 +1528,7 @@ fn validate_hook_lease(lease: &HookLease) -> io::Result<()> {
 fn safe_name(value: &str) -> String {
     let mut name = String::with_capacity(value.len());
     for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.') {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || (byte == b'.' && !name.is_empty()) {
             name.push(char::from(byte));
         } else {
             use std::fmt::Write as _;
@@ -1555,7 +1684,7 @@ mod tests {
 
     #[test]
     fn safe_name_cannot_escape_state_directory() {
-        assert_eq!(safe_name("../../thread/one"), ".._2F.._2Fthread_2Fone");
+        assert_eq!(safe_name("../../thread/one"), "_2E._2F.._2Fthread_2Fone");
         assert_ne!(safe_name("thread/one"), safe_name("thread_2Fone"));
     }
 

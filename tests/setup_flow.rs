@@ -127,6 +127,14 @@ fn dry_run_writes_nothing_and_modified_skill_is_not_deleted() {
     setup(&target, false).unwrap();
     let skill = target.skill_dir.join("SKILL.md");
     fs::write(&skill, "locally modified\n").unwrap();
+    for dry_run in [true, false, false] {
+        let report = setup(&target, dry_run).unwrap();
+        assert!(report.changes.iter().any(|change| {
+            change.path == skill && change.action == ChangeKind::RetainedModified
+        }));
+        assert_eq!(fs::read_to_string(&skill).unwrap(), "locally modified\n");
+        assert!(inspect_skill(&target).is_err());
+    }
     let report = uninstall(&target, false).unwrap();
     assert!(
         report.changes.iter().any(|change| {
@@ -134,6 +142,113 @@ fn dry_run_writes_nothing_and_modified_skill_is_not_deleted() {
         })
     );
     assert_eq!(fs::read_to_string(skill).unwrap(), "locally modified\n");
+}
+
+#[test]
+fn setup_updates_only_unmodified_files_from_a_previous_installation() {
+    let project = TestDir::new();
+    let target = SetupTarget::project(project.as_ref());
+    let dir = &target.skill_dir;
+    fs::create_dir_all(dir.join("agents")).unwrap();
+    let skill = dir.join("SKILL.md");
+    let metadata = dir.join("agents/openai.yaml");
+    fs::write(&skill, "previous skill\n").unwrap();
+    fs::write(&metadata, "custom metadata\n").unwrap();
+    fs::write(
+        dir.join(".open-wake.json"),
+        r#"{"SKILL.md":"9d5225fd4823ab7d","agents/openai.yaml":"1c50fdb1684d3625"}"#,
+    )
+    .unwrap();
+    let preview = setup(&target, true).unwrap();
+    assert!(
+        preview
+            .changes
+            .iter()
+            .any(|c| c.path == skill && c.action == ChangeKind::Updated)
+    );
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "previous skill\n");
+    setup(&target, false).unwrap();
+    assert_eq!(
+        fs::read_to_string(&skill).unwrap(),
+        include_str!("../skills/open-wake/SKILL.md")
+    );
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), "custom metadata\n");
+    setup(&target, false).unwrap();
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), "custom metadata\n");
+
+    // Restoring the previous managed bytes allows a later version to remove them.
+    fs::write(&metadata, "previous metadata\n").unwrap();
+    uninstall(&target, true).unwrap();
+    assert!(metadata.exists());
+    uninstall(&target, false).unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
+fn an_untracked_skill_or_corrupt_manifest_is_preserved_as_a_unit() {
+    let project = TestDir::new();
+    let target = SetupTarget::project(project.as_ref());
+    let dir = &target.skill_dir;
+    fs::create_dir_all(dir.join("agents")).unwrap();
+    let metadata = dir.join("agents/openai.yaml");
+    let manifest = dir.join(".open-wake.json");
+    fs::write(&metadata, "unrelated skill").unwrap();
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::write(&manifest, "malformed").unwrap();
+        }
+        for report in [
+            setup(&target, false).unwrap(),
+            uninstall(&target, false).unwrap(),
+        ] {
+            assert!(
+                report
+                    .changes
+                    .iter()
+                    .any(|c| c.action == ChangeKind::RetainedModified)
+            );
+        }
+        assert_eq!(fs::read_to_string(&metadata).unwrap(), "unrelated skill");
+        assert!(!dir.join("SKILL.md").exists());
+        assert_eq!(manifest.exists(), corrupt);
+        if corrupt {
+            assert_eq!(fs::read_to_string(&manifest).unwrap(), "malformed");
+        }
+    }
+}
+
+#[test]
+fn skill_management_skips_symlinked_directories_and_files() {
+    let root = TestDir::new();
+    let target = SetupTarget::project(root.as_ref());
+    let dir = &target.skill_dir;
+    setup(&target, false).unwrap();
+    let original = root.as_ref().join("original");
+    fs::rename(dir.join("agents"), &original).unwrap();
+    symlink(&original, dir.join("agents")).unwrap();
+    for report in [
+        setup(&target, false).unwrap(),
+        uninstall(&target, false).unwrap(),
+    ] {
+        assert!(
+            report
+                .changes
+                .iter()
+                .any(|c| c.action == ChangeKind::RetainedModified)
+        );
+    }
+    assert!(original.join("openai.yaml").exists());
+    assert!(dir.join("agents").is_symlink());
+
+    fs::remove_file(dir.join("agents")).unwrap();
+    fs::rename(&original, dir.join("agents")).unwrap();
+    let skill = dir.join("SKILL.md");
+    fs::rename(&skill, &original).unwrap();
+    symlink(&original, &skill).unwrap();
+    setup(&target, false).unwrap();
+    uninstall(&target, false).unwrap();
+    assert!(skill.is_symlink());
+    assert!(original.is_file());
 }
 
 #[test]
@@ -229,14 +344,20 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
         std::env::var("PATH").unwrap_or_default()
     );
 
-    let setup_output = Command::new(&executable)
+    let cli = || {
+        let mut command = Command::new(&executable);
+        command
+            .env("HOME", &home)
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("OPEN_WAKE_STATE_DIR", root.as_ref().join("state"))
+            .env("OPEN_WAKE_JOB_DIR", root.as_ref().join("jobs"))
+            .env("PATH", &path);
+        command
+    };
+    let setup_output = cli()
         .args(["setup", "--scope", "project", "--project-dir"])
         .arg(&project)
         .args(["--json"])
-        .env("HOME", &home)
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("OPEN_WAKE_NO_UPDATE_CHECK", "1")
-        .env("PATH", &path)
         .output()
         .unwrap();
     assert!(
@@ -245,14 +366,19 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
         String::from_utf8_lossy(&setup_output.stderr)
     );
 
-    let doctor_output = Command::new(&executable)
+    let curl = bin.join("curl");
+    fs::write(&curl, "#!/bin/sh\ntouch \"$HOME/curl-invoked\"\nexit 1\n").unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let jobs = root.as_ref().join("jobs");
+    let unrelated = jobs.join("job-unrelated");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("job.json"), "malformed history").unwrap();
+    let doctor_output = cli()
         .args(["doctor", "--scope", "project", "--project-dir"])
         .arg(&project)
+        .arg("--job-dir")
+        .arg(&jobs)
         .arg("--json")
-        .env("HOME", &home)
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("OPEN_WAKE_NO_UPDATE_CHECK", "1")
-        .env("PATH", &path)
         .output()
         .unwrap();
     assert!(
@@ -263,6 +389,18 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
     );
     let report: Value = serde_json::from_slice(&doctor_output.stdout).unwrap();
     assert_eq!(report["ok"], true);
+    assert!(!home.join("curl-invoked").exists());
+    let checks = report["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|check| { check["name"] == "job_directory" && check["status"] == "pass" })
+    );
+    assert!(
+        !checks.iter().any(|check| {
+            check["name"] == "release_update" || check["name"] == "job_supervisors"
+        })
+    );
     assert!(report["checks"].as_array().unwrap().iter().any(|check| {
         check["name"] == "project_hook_trust"
             && check["status"] == "warn"
@@ -293,13 +431,9 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
         value(format!("sha256:{}", "a".repeat(64)));
     fs::write(&config_path, config.to_string()).unwrap();
 
-    let trusted_doctor = Command::new(&executable)
+    let trusted_doctor = cli()
         .args(["doctor", "--scope", "project", "--project-dir"])
         .arg(&project)
-        .env("HOME", &home)
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("OPEN_WAKE_NO_UPDATE_CHECK", "1")
-        .env("PATH", &path)
         .output()
         .unwrap();
     assert!(trusted_doctor.status.success());
@@ -310,14 +444,10 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
     config["hooks"]["state"][&state_key]["enabled"] = value(false);
     fs::write(&config_path, config.to_string()).unwrap();
 
-    let disabled_doctor = Command::new(&executable)
+    let disabled_doctor = cli()
         .args(["doctor", "--scope", "project", "--project-dir"])
         .arg(&project)
         .arg("--json")
-        .env("HOME", &home)
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("OPEN_WAKE_NO_UPDATE_CHECK", "1")
-        .env("PATH", &path)
         .output()
         .unwrap();
     assert!(!disabled_doctor.status.success());
@@ -330,35 +460,23 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
             .any(|check| { check["name"] == "project_hook_enabled" && check["status"] == "fail" })
     );
 
-    let repair = Command::new(&executable)
+    let repair = cli()
         .args(["setup", "--scope", "project", "--project-dir"])
         .arg(&project)
-        .env("HOME", &home)
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("PATH", &path)
         .output()
         .unwrap();
     assert!(repair.status.success());
 
-    let uninstall_output = Command::new(&executable)
+    let uninstall_output = cli()
         .args(["uninstall", "--scope", "project", "--project-dir"])
         .arg(&project)
-        .env("HOME", &home)
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("PATH", &path)
         .output()
         .unwrap();
     assert!(uninstall_output.status.success());
     assert!(!project.join(".codex/hooks.json").exists());
     assert!(!project.join(".agents/skills/open-wake").exists());
 
-    let user_setup = Command::new(&executable)
-        .args(["setup", "--scope", "user"])
-        .env("HOME", &home)
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("PATH", &path)
-        .output()
-        .unwrap();
+    let user_setup = cli().args(["setup", "--scope", "user"]).output().unwrap();
     assert!(user_setup.status.success());
     fs::create_dir_all(project.join(".codex")).unwrap();
     fs::write(
@@ -366,14 +484,10 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
         r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"printf unrelated"}]}]}}"#,
     )
     .unwrap();
-    let automatic_doctor = Command::new(&executable)
+    let automatic_doctor = cli()
         .args(["doctor", "--project-dir"])
         .arg(&project)
         .arg("--json")
-        .env("HOME", &home)
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("OPEN_WAKE_NO_UPDATE_CHECK", "1")
-        .env("PATH", &path)
         .output()
         .unwrap();
     assert!(automatic_doctor.status.success());
@@ -386,102 +500,23 @@ fn cli_setup_doctor_and_uninstall_complete_a_project_lifecycle() {
             .iter()
             .any(|check| { check["name"] == "project_hook" })
     );
-}
 
-#[test]
-fn update_check_reports_a_new_release_without_modifying_the_binary() {
-    let root = TestDir::new();
-    let bin = root.as_ref().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let fake_curl = bin.join("curl");
-    fs::write(
-        &fake_curl,
-        "#!/bin/sh\nprintf '%s\\n' '{\"tag_name\":\"v9.0.0\",\"html_url\":\"https://example.test/v9.0.0\",\"assets\":[]}'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
-    let executable = PathBuf::from(env!("CARGO_BIN_EXE_open-wake"));
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-
-    let output = Command::new(&executable)
-        .args(["update", "--check", "--json"])
-        .env("PATH", &path)
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["current"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(report["latest"], "9.0.0");
-    assert_eq!(report["update_available"], true);
-
-    let output = Command::new(&executable)
-        .arg("update")
-        .env("PATH", &path)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--yes"));
-}
-
-#[test]
-fn doctor_reuses_update_cache_but_explicit_check_is_fresh() {
-    let root = TestDir::new();
-    let project = root.as_ref().join("project");
-    let bin = root.as_ref().join("bin");
-    let count = root.as_ref().join("curl-count");
-    fs::create_dir_all(&project).unwrap();
-    fs::create_dir_all(&bin).unwrap();
-    let fake_codex = bin.join("codex");
-    fs::write(
-        &fake_codex,
-        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'codex-cli test' ;;\n  features) echo 'hooks stable true' ;;\n  *) exit 2 ;;\nesac\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
-    let fake_curl = bin.join("curl");
-    fs::write(
-        &fake_curl,
-        format!(
-            "#!/bin/sh\nprintf x >>'{}'\nprintf '%s\\n' '{{\"tag_name\":\"v9.0.0\",\"html_url\":\"https://example.test/v9.0.0\",\"assets\":[]}}'\n",
-            count.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
-    let executable = PathBuf::from(env!("CARGO_BIN_EXE_open-wake"));
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-
-    for _ in 0..2 {
-        let output = Command::new(&executable)
-            .args(["doctor", "--scope", "project", "--project-dir"])
-            .arg(&project)
-            .args(["--job-dir"])
-            .arg(root.as_ref().join("jobs"))
-            .arg("--json")
-            .env("HOME", root.as_ref())
-            .env("OPEN_WAKE_CACHE_DIR", root.as_ref().join("cache"))
-            .env("PATH", &path)
+    let user_skill = home.join(".agents/skills/open-wake/SKILL.md");
+    fs::write(&user_skill, "edited").unwrap();
+    for operation in ["setup", "uninstall"] {
+        let output = cli()
+            .args([operation, "--scope", "user", "--json"])
             .output()
             .unwrap();
-        assert!(serde_json::from_slice::<Value>(&output.stdout).is_ok());
+        assert!(!output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| { change["action"] == "retained_modified" })
+        );
+        assert_eq!(fs::read_to_string(&user_skill).unwrap(), "edited");
     }
-    assert_eq!(fs::read_to_string(&count).unwrap(), "x");
-
-    let output = Command::new(&executable)
-        .args(["update", "--check", "--json"])
-        .env("OPEN_WAKE_CACHE_DIR", root.as_ref().join("cache"))
-        .env("PATH", &path)
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert_eq!(fs::read_to_string(&count).unwrap(), "xx");
 }

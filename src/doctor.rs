@@ -1,13 +1,12 @@
+use crate::job;
 use crate::setup::{
     InstallScope, SetupTarget, inspect_hook, inspect_hook_enabled, inspect_hook_trust_record,
     inspect_skill,
 };
-use crate::update::check_for_update_cached;
 use crate::{
     ArmRequest, Condition, ConditionStatus, StopHookInput, WatcherState, WatcherStatus, arm,
     directory_can_be_created, handle_stop_hook, inspect_condition, status,
 };
-use crate::{job, job::JobState};
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -76,8 +75,7 @@ pub fn doctor(
     inspect_state_directory(state_dir, &mut report);
     inspect_protocol(&mut report);
     inspect_current_condition(state_dir, &mut report);
-    inspect_jobs(job_root, &mut report);
-    inspect_release(&mut report);
+    inspect_job_directory(job_root, &mut report);
 
     if targets.is_empty() {
         report.push(DoctorCheck {
@@ -281,102 +279,23 @@ fn observed_at_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn inspect_release(report: &mut DoctorReport) {
-    if env::var_os("OPEN_WAKE_NO_UPDATE_CHECK").is_some() {
-        return;
-    }
-    match check_for_update_cached() {
-        Ok((update, _)) if update.update_available => report.push(DoctorCheck {
-            name: "release_update".to_owned(),
-            status: CheckStatus::Warn,
-            detail: format!(
-                "open-wake {} is available; current version is {}{}",
-                update.latest,
-                update.current,
-                if update.cached { " (cached check)" } else { "" }
-            ),
-            fix: Some("run `open-wake update`".to_owned()),
-        }),
-        Ok((update, _)) => report.push(DoctorCheck {
-            name: "release_update".to_owned(),
-            status: CheckStatus::Pass,
-            detail: format!(
-                "open-wake {} is the latest release{}",
-                update.current,
-                if update.cached { " (cached check)" } else { "" }
-            ),
-            fix: None,
-        }),
-        Err(error) => report.push(DoctorCheck {
-            name: "release_update".to_owned(),
-            status: CheckStatus::Warn,
-            detail: format!("could not check GitHub Releases: {error}"),
-            fix: Some(
-                "check the network or set `OPEN_WAKE_NO_UPDATE_CHECK=1` for offline doctor runs"
-                    .to_owned(),
-            ),
-        }),
-    }
-}
-
-fn inspect_jobs(job_root: &Path, report: &mut DoctorReport) {
-    if !directory_can_be_created(job_root) {
-        report.push(DoctorCheck {
-            name: "job_supervisors".to_owned(),
-            status: CheckStatus::Fail,
-            detail: format!("job directory is not writable: {}", job_root.display()),
-            fix: Some("choose a writable directory with OPEN_WAKE_JOB_DIR or --job-dir".to_owned()),
-        });
-        return;
-    }
-    match job::list(job_root) {
-        Ok(jobs) => {
-            let stale = jobs
-                .iter()
-                .filter(|job| job.state == JobState::Stale)
-                .collect::<Vec<_>>();
-            if stale.is_empty() {
-                let active = jobs
-                    .iter()
-                    .filter(|job| matches!(job.state, JobState::Starting | JobState::Running))
-                    .count();
-                report.push(DoctorCheck {
-                    name: "job_supervisors".to_owned(),
-                    status: CheckStatus::Pass,
-                    detail: format!(
-                        "{}: {} recorded jobs, {active} active, no stale supervisor heartbeats",
-                        job_root.display(),
-                        jobs.len(),
-                    ),
-                    fix: None,
-                });
-            } else {
-                let detail = stale
-                    .iter()
-                    .map(|job| format!("{} ({})", job.id, job.log_path.display()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                report.push(DoctorCheck {
-                    name: "job_supervisors".to_owned(),
-                    status: CheckStatus::Warn,
-                    detail: format!(
-                        "stale supervisor heartbeat for {}; a child command may still be running",
-                        detail
-                    ),
-                    fix: Some(
-                        "inspect the recorded log and process IDs before stopping anything; doctor never kills or deletes jobs"
-                            .to_owned(),
-                    ),
-                });
-            }
-        }
-        Err(error) => report.push(DoctorCheck {
-            name: "job_supervisors".to_owned(),
-            status: CheckStatus::Warn,
-            detail: format!("could not inspect {}: {error}", job_root.display()),
-            fix: Some("inspect the job directory permissions and JSON records".to_owned()),
-        }),
-    }
+fn inspect_job_directory(job_root: &Path, report: &mut DoctorReport) {
+    let writable = directory_can_be_created(job_root);
+    report.push(DoctorCheck {
+        name: "job_directory".to_owned(),
+        status: if writable {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        detail: if writable {
+            format!("writable job directory: {}", job_root.display())
+        } else {
+            format!("job directory is not writable: {}", job_root.display())
+        },
+        fix: (!writable)
+            .then(|| "choose a writable directory with OPEN_WAKE_JOB_DIR or --job-dir".to_owned()),
+    });
 }
 
 fn inspect_binary(binary: &Path, report: &mut DoctorReport) {
@@ -513,7 +432,10 @@ fn inspect_target(target: &SetupTarget, report: &mut DoctorReport) {
             name: format!("{prefix}_skill"),
             status: CheckStatus::Fail,
             detail: error,
-            fix: Some(target.setup_command()),
+            fix: Some(format!(
+                "review and save any local edits before running {}",
+                target.setup_command()
+            )),
         }),
     }
     match inspect_hook_enabled(target) {
@@ -681,35 +603,19 @@ mod tests {
     }
 
     #[test]
-    fn stale_jobs_are_warnings_and_are_not_removed() {
+    fn doctor_only_checks_job_directory_access() {
         let workspace = DoctorDir::new().unwrap();
         let root = workspace.as_ref().join("jobs");
-        let spec = job::prepare(
-            &root,
-            "thread".to_owned(),
-            Some("stale build".to_owned()),
-            workspace.as_ref().to_owned(),
-            vec!["true".to_owned()],
-        )
-        .unwrap();
-        let spec_path = root.join(&spec.id).join("job.json");
-        let mut stored: job::JobSpec =
-            serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
-        stored.created_at_ms = 0;
-        fs::write(&spec_path, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
-
         let mut report = DoctorReport::new();
-        inspect_jobs(&root, &mut report);
-
-        let check = report
-            .checks
-            .iter()
-            .find(|check| check.name == "job_supervisors")
-            .unwrap();
-        assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains(&spec.id));
-        assert!(spec_path.exists());
+        inspect_job_directory(&root, &mut report);
         assert!(report.ok);
+        assert!(!root.exists());
+
+        fs::write(&root, "not a directory").unwrap();
+        inspect_job_directory(&root, &mut report);
+        assert!(!report.ok);
+        assert_eq!(report.checks[1].name, "job_directory");
+        assert_eq!(fs::read_to_string(&root).unwrap(), "not a directory");
     }
 
     #[test]
@@ -744,6 +650,7 @@ mod tests {
         let job_root = workspace.as_ref().join("jobs");
         let spec = job::prepare(
             &job_root,
+            workspace.as_ref(),
             "thread".to_owned(),
             Some("terminal build".to_owned()),
             workspace.as_ref().to_owned(),
@@ -839,6 +746,7 @@ mod tests {
         let job_root = workspace.as_ref().join("jobs");
         let spec = job::prepare(
             &job_root,
+            workspace.as_ref(),
             "thread".to_owned(),
             Some("missing build".to_owned()),
             workspace.as_ref().to_owned(),

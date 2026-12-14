@@ -733,6 +733,7 @@ fn recorded_job_failure_wins_when_the_hook_starts_after_the_deadline() {
     let job_root = state.as_ref().join("jobs");
     let spec = open_wake::job::prepare(
         &job_root,
+        state.as_ref(),
         "thread-job-crosses-deadline".to_owned(),
         Some("recorded job".to_owned()),
         state.as_ref().to_owned(),
@@ -1311,4 +1312,31 @@ fn missing_json_status_is_null_and_inaccessible_runtime_is_not_redirected() {
     let arm = invoke(&["arm", "--", "true"]);
     assert!(!arm.status.success());
     assert!(String::from_utf8_lossy(&arm.stderr).contains("Use native waiting"));
+}
+
+#[test]
+fn arm_json_returns_registration_without_command_arguments() {
+    let dir = TestDir::new();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_open-wake"))
+        .env("OPEN_WAKE_STATE_DIR", dir.as_ref())
+        .env("CODEX_THREAD_ID", "receipt")
+        .args([
+            "arm",
+            "--json",
+            "--timeout",
+            "3m",
+            "--",
+            "echo",
+            "private-argument",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(!receipt.to_string().contains("private-argument"));
+    assert_eq!(
+        receipt["condition_id"],
+        status(dir.as_ref(), "receipt").unwrap().unwrap().id
+    );
+    assert_eq!(receipt["timeout_ms"], 180_000);
 }

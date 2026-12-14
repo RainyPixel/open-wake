@@ -4,7 +4,7 @@ use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +16,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const CHILD_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const SUPERVISOR_START_TIMEOUT: Duration = Duration::from_secs(5);
 const SUPERVISOR_START_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+const JOB_SPEC_VERSION: u8 = 2;
 pub const STALE_AFTER: Duration = Duration::from_secs(5);
 static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 
@@ -24,6 +25,7 @@ pub struct JobSpec {
     pub version: u8,
     pub id: String,
     pub session_id: String,
+    pub state_dir: PathBuf,
     pub label: Option<String>,
     pub cwd: PathBuf,
     pub command: Vec<String>,
@@ -89,6 +91,7 @@ pub enum JobState {
 #[derive(Debug, Clone, Serialize)]
 pub struct JobSnapshot {
     pub id: String,
+    pub state_dir: PathBuf,
     pub label: Option<String>,
     pub state: JobState,
     pub supervisor_pid: Option<u32>,
@@ -109,7 +112,10 @@ impl JobSnapshot {
     }
 
     pub fn summary(&self) -> String {
-        let label = self.label.as_deref().unwrap_or(&self.id);
+        let label = match &self.label {
+            Some(label) => format!("{} ({label})", self.id),
+            None => self.id.clone(),
+        };
         match self.state {
             JobState::Starting => format!(
                 "job `{label}` is starting; log: {}",
@@ -171,8 +177,24 @@ fn choose_job_root(preferred: Option<PathBuf>, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
+// A new attachment and a history sweep must not pass one another.
+pub fn lock_history(root: &Path) -> Result<File, String> {
+    crate::lock_exclusive(File::open(root).map_err(io_error("open job root"))?)
+}
+
+pub(crate) fn canonical_state_dir(path: &Path) -> Result<PathBuf, String> {
+    // Recreate an expired runtime directory without chmod on unrelated paths.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .and_then(|()| path.canonicalize())
+        .map_err(|error| format!("cannot prepare state directory {}: {error}. The command and Stop hook need the same private directory. Use native waiting if permissions differ", path.display()))
+}
+
 pub fn prepare(
     root: &Path,
+    state_dir: &Path,
     session_id: String,
     label: Option<String>,
     cwd: PathBuf,
@@ -187,6 +209,7 @@ pub fn prepare(
             cwd.display()
         ));
     }
+    let state_dir = canonical_state_dir(state_dir)?;
     crate::state::ensure_state_dir(root).map_err(io_error("create job root"))?;
     let root = root
         .canonicalize()
@@ -198,9 +221,10 @@ pub fn prepare(
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("secure job directory {}: {error}", directory.display()))?;
     let spec = JobSpec {
-        version: 1,
+        version: JOB_SPEC_VERSION,
         id,
         session_id,
+        state_dir,
         label,
         cwd,
         command,
@@ -304,7 +328,7 @@ pub fn supervise(directory: &Path) -> Result<(), String> {
 fn supervise_inner(directory: &Path) -> Result<(), String> {
     let spec_path = directory.join("job.json");
     let mut spec: JobSpec = read_json(&spec_path).map_err(io_error("read job specification"))?;
-    if spec.version != 1 || spec.command.is_empty() {
+    if spec.version != JOB_SPEC_VERSION || spec.command.is_empty() {
         return Err("invalid job specification".to_owned());
     }
     write_heartbeat(directory).map_err(io_error("write supervisor heartbeat"))?;
@@ -360,17 +384,54 @@ fn supervise_inner(directory: &Path) -> Result<(), String> {
     }
 }
 
+fn read_spec(directory: &Path, id: &str) -> Result<JobSpec, String> {
+    if directory.is_symlink() {
+        return Err("job directory cannot be a symbolic link".to_owned());
+    }
+    let spec: JobSpec =
+        read_json(&directory.join("job.json")).map_err(io_error("read job specification"))?;
+    if spec.version != JOB_SPEC_VERSION
+        || spec.id != id
+        || spec.command.is_empty()
+        || !spec.state_dir.is_absolute()
+    {
+        return Err("invalid job specification".to_owned());
+    }
+    Ok(spec)
+}
+
+pub(crate) fn lock_initial_wait(
+    reference: &JobReference,
+    state_dir: &Path,
+    session: &str,
+) -> Result<File, String> {
+    let lock = lock_history(&reference.root)?;
+    let dir = checked_job_dir(&reference.root, &reference.id)?;
+    let spec = read_spec(&dir, &reference.id)?;
+    if spec.session_id != session
+        || spec.state_dir != canonical_state_dir(state_dir)?
+        || spec.log_path != dir.join("output.log")
+        || !reference.root.is_absolute()
+        || reference
+            .root
+            .canonicalize()
+            .map_err(io_error("resolve job root"))?
+            != reference.root
+    {
+        return Err(
+            "initial job wait must use its recorded session, state directory and job root".into(),
+        );
+    }
+    Ok(lock)
+}
+
 pub fn snapshot(root: &Path, id: &str) -> Result<JobSnapshot, String> {
     snapshot_at(root, id, now_ms)
 }
 
 fn snapshot_at(root: &Path, id: &str, clock: impl FnOnce() -> u64) -> Result<JobSnapshot, String> {
     let directory = checked_job_dir(root, id)?;
-    let spec: JobSpec =
-        read_json(&directory.join("job.json")).map_err(io_error("read job specification"))?;
-    if spec.version != 1 || spec.id != id || spec.command.is_empty() {
-        return Err("invalid job specification".to_owned());
-    }
+    let spec = read_spec(&directory, id)?;
     // A published result takes precedence over heartbeat loss or corruption.
     let heartbeat = read_heartbeat(&directory);
     let observed_at_ms = clock();
@@ -402,6 +463,7 @@ fn snapshot_at(root: &Path, id: &str, clock: impl FnOnce() -> u64) -> Result<Job
     };
     Ok(JobSnapshot {
         id: spec.id,
+        state_dir: spec.state_dir,
         label: spec.label,
         state,
         supervisor_pid: spec.supervisor_pid,
@@ -440,7 +502,18 @@ pub(crate) fn observe(reference: &JobReference) -> Result<Option<JobOutcome>, St
     }
 }
 
-pub fn list(root: &Path) -> Result<Vec<JobSnapshot>, String> {
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum JobEntry {
+    Available(JobSnapshot),
+    Unavailable {
+        id: String,
+        state: &'static str,
+        error: String,
+    },
+}
+
+pub fn list(root: &Path) -> Result<Vec<JobEntry>, String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -457,9 +530,19 @@ pub fn list(root: &Path) -> Result<Vec<JobSnapshot>, String> {
             continue;
         }
         let id = entry.file_name().to_string_lossy().into_owned();
-        jobs.push(snapshot(root, &id)?);
+        jobs.push(match snapshot(root, &id) {
+            Ok(job) => JobEntry::Available(job),
+            Err(error) => JobEntry::Unavailable {
+                id,
+                state: "unavailable",
+                error,
+            },
+        });
     }
-    jobs.sort_by_key(|job| job.created_at_ms);
+    jobs.sort_by_key(|entry| match entry {
+        JobEntry::Available(job) => job.created_at_ms,
+        JobEntry::Unavailable { .. } => u64::MAX,
+    });
     Ok(jobs)
 }
 
@@ -582,6 +665,7 @@ mod tests {
         let root = TestDir::new();
         let spec = prepare(
             &root.0,
+            &root.0,
             "thread".to_owned(),
             Some("build".to_owned()),
             root.0.clone(),
@@ -618,6 +702,7 @@ mod tests {
     fn launcher_rejects_a_supervisor_without_startup_acknowledgement() {
         let root = TestDir::new();
         let spec = prepare(
+            &root.0,
             &root.0,
             "thread".to_owned(),
             Some("build".to_owned()),

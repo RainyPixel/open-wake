@@ -835,6 +835,7 @@ fn lost_supervisor_wakes_without_claiming_the_child_stopped() {
     let jobs = workspace.as_ref().join("jobs");
     let spec = open_wake::job::prepare(
         &jobs,
+        &state,
         "lost".into(),
         None,
         workspace.as_ref().to_owned(),
@@ -915,4 +916,98 @@ fn a_job_timeout_leaves_the_command_running_and_preserves_the_wait_status() {
     assert!(status.get("job_outcome").is_none());
     assert_eq!(status["job_status"]["result"]["exit_code"], 42);
     assert_eq!(stop_hook(&state, "timeout"), json!({}));
+}
+
+fn gc_command(state: &Path, jobs: &Path) -> Command {
+    let mut command = Command::new(binary());
+    command
+        .args(["gc", "--json", "--older-than", "1ms", "--state-dir"])
+        .arg(state)
+        .arg("--job-dir")
+        .arg(jobs);
+    command
+}
+
+#[test]
+fn gc_checks_active_waits_age_and_the_whole_record_before_removal() {
+    let workspace = TestDir::new();
+    let state = workspace.as_ref().join("state");
+    let jobs = workspace.as_ref().join("jobs");
+    let mut dirs = Vec::new();
+    for session in [".active.owner", "expired", "extra", "damaged", "link"] {
+        let launch = run_json(&state, &jobs, session, "30s", "echo log; exit 7");
+        let dir = jobs.join(launch["job_id"].as_str().unwrap());
+        wait_for_file(&dir.join("result.json"));
+        if session != ".active.owner" {
+            open_wake::cancel(&state, session).unwrap();
+        }
+        dirs.push(dir);
+    }
+    fs::write(dirs[2].join("my-notes"), "keep").unwrap();
+    fs::write(dirs[3].join("result.json"), "{").unwrap();
+    fs::remove_file(dirs[4].join("output.log")).unwrap();
+    std::os::unix::fs::symlink(dirs[0].join("output.log"), dirs[4].join("output.log")).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    let bytes: u64 = fs::read_dir(&dirs[1])
+        .unwrap()
+        .map(|file| file.unwrap().metadata().unwrap().len())
+        .sum();
+    let dry = successful_json(gc_command(&state, &jobs).arg("--dry-run").output().unwrap());
+    assert_eq!(
+        dry["jobs"],
+        json!([dirs[1].file_name().unwrap().to_str().unwrap()])
+    );
+    assert_eq!(dry["bytes"], bytes);
+    assert_eq!(dry["skipped"], 4);
+    assert!(dirs.iter().all(|dir| dir.is_dir()));
+    let other = workspace.as_ref().join("other");
+    fs::create_dir(&other).unwrap();
+    assert_eq!(
+        successful_json(gc_command(&other, &jobs).output().unwrap())["jobs"],
+        json!([])
+    );
+    let bad = state.join("broken.json");
+    fs::write(&bad, b"{").unwrap();
+    assert!(!gc_command(&state, &jobs).output().unwrap().status.success());
+    assert!(dirs[1].is_dir());
+    fs::remove_file(bad).unwrap();
+    let applied = successful_json(gc_command(&state, &jobs).output().unwrap());
+    assert_eq!(applied["jobs"], dry["jobs"]);
+    assert_eq!(applied["bytes"], dry["bytes"]);
+    assert!(!dirs[1].exists());
+    for idx in [0, 2, 3, 4] {
+        assert!(dirs[idx].is_dir());
+    }
+    assert!(
+        stop_hook(&state, ".active.owner")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("exit code 7")
+    );
+}
+
+#[test]
+fn gc_waits_for_the_history_lock_and_preserves_a_pending_job() {
+    let workspace = TestDir::new();
+    let state = workspace.as_ref().join("state");
+    let jobs = workspace.as_ref().join("jobs");
+    let launched = run_json(&state, &jobs, "initial", "30s", "exit 0");
+    let id = launched["job_id"].as_str().unwrap();
+    let job = jobs.join(id);
+    wait_for_file(&job.join("result.json"));
+
+    thread::sleep(Duration::from_millis(5));
+    let lock = open_wake::job::lock_history(&jobs).unwrap();
+    let mut gc = gc_command(&state, &jobs)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert!(gc.try_wait().unwrap().is_none());
+    drop(lock);
+    assert_eq!(
+        successful_json(gc.wait_with_output().unwrap())["jobs"],
+        json!([])
+    );
+    assert!(job.is_dir());
 }

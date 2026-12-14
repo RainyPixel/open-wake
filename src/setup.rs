@@ -1,6 +1,7 @@
 use crate::{HOOK_TIMEOUT_SECONDS, shell_quote};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -11,8 +12,13 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 pub const MANAGED_STATUS_MESSAGE: &str = "open-wake: waiting for armed condition";
 const HOOK_DESCRIPTION: &str = "Resume Codex when an armed local condition completes.";
-const SKILL_MD: &str = include_str!("../skills/open-wake/SKILL.md");
-const OPENAI_YAML: &str = include_str!("../skills/open-wake/agents/openai.yaml");
+const SKILL_FILES: [(&str, &[u8]); 2] = [
+    ("SKILL.md", include_bytes!("../skills/open-wake/SKILL.md")),
+    (
+        "agents/openai.yaml",
+        include_bytes!("../skills/open-wake/agents/openai.yaml"),
+    ),
+];
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -142,20 +148,7 @@ pub fn setup(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, String>
             dry_run,
         )?);
     }
-    changes.push(install_file(
-        &target.skill_dir.join("SKILL.md"),
-        SKILL_MD.as_bytes(),
-        0o644,
-        dry_run,
-        target.skill_dir.join("SKILL.md").exists(),
-    )?);
-    changes.push(install_file(
-        &target.skill_dir.join("agents/openai.yaml"),
-        OPENAI_YAML.as_bytes(),
-        0o644,
-        dry_run,
-        target.skill_dir.join("agents/openai.yaml").exists(),
-    )?);
+    changes.extend(manage_skill(target, SkillAction::Install, dry_run)?);
     Ok(SetupReport {
         scope: target.scope,
         dry_run,
@@ -207,22 +200,9 @@ pub fn uninstall(target: &SetupTarget, dry_run: bool) -> Result<SetupReport, Str
         });
     }
 
-    changes.push(remove_owned_file(
-        &target.skill_dir.join("SKILL.md"),
-        SKILL_MD.as_bytes(),
-        dry_run,
-    )?);
-    changes.push(remove_owned_file(
-        &target.skill_dir.join("agents/openai.yaml"),
-        OPENAI_YAML.as_bytes(),
-        dry_run,
-    )?);
-    if !dry_run {
-        remove_if_empty(&target.skill_dir.join("agents"))?;
-        remove_if_empty(&target.skill_dir)?;
-        if let Some(parent) = target.hook_path.parent() {
-            remove_if_empty(parent)?;
-        }
+    changes.extend(manage_skill(target, SkillAction::Remove, dry_run)?);
+    if !dry_run && let Some(parent) = target.hook_path.parent() {
+        remove_if_empty(parent)?;
     }
 
     Ok(SetupReport {
@@ -330,11 +310,15 @@ fn read_managed_hook_state(target: &SetupTarget) -> Result<Option<(String, Table
 }
 
 pub fn inspect_skill(target: &SetupTarget) -> Result<(), String> {
-    inspect_file(&target.skill_dir.join("SKILL.md"), SKILL_MD.as_bytes())?;
-    inspect_file(
-        &target.skill_dir.join("agents/openai.yaml"),
-        OPENAI_YAML.as_bytes(),
-    )
+    for change in manage_skill(target, SkillAction::Install, true)? {
+        if change.action != ChangeKind::Unchanged {
+            return Err(format!(
+                "{} is missing, stale or locally modified",
+                change.path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn managed_hook_group(command: &str) -> Value {
@@ -649,38 +633,140 @@ fn install_file(
     })
 }
 
-fn remove_owned_file(path: &Path, expected: &[u8], dry_run: bool) -> Result<FileChange, String> {
-    let current = match fs::read(path) {
-        Ok(current) => current,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(FileChange {
-                path: path.to_owned(),
-                action: ChangeKind::Missing,
-            });
-        }
-        Err(error) => return Err(format!("read {}: {error}", path.display())),
-    };
-    if current != expected {
-        return Ok(FileChange {
-            path: path.to_owned(),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkillAction {
+    Install,
+    Remove,
+}
+
+// FNV-1a detects local edits across upgrades. It is not a trust or provenance check.
+fn skill_checksum(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("{hash:016x}")
+}
+
+fn manage_skill(
+    target: &SetupTarget,
+    action: SkillAction,
+    dry_run: bool,
+) -> Result<Vec<FileChange>, String> {
+    let dir = &target.skill_dir;
+    let manifest = dir.join(".open-wake.json");
+    let retained = |path| {
+        Ok(vec![FileChange {
+            path,
             action: ChangeKind::RetainedModified,
+        }])
+    };
+    // Never follow a link inside .agents when replacing files or pruning directories.
+    for path in dir
+        .ancestors()
+        .take(3)
+        .chain([dir.join("agents").as_path()])
+    {
+        if path.is_symlink() || (path.exists() && !path.is_dir()) {
+            return retained(path.to_owned());
+        }
+    }
+    if manifest.is_symlink() || (manifest.exists() && !manifest.is_file()) {
+        return retained(manifest);
+    }
+
+    let tracked = manifest.exists();
+    let mut checksums = if tracked {
+        let bytes =
+            fs::read(&manifest).map_err(|error| format!("read {}: {error}", manifest.display()))?;
+        let Ok(saved) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) else {
+            return retained(manifest);
+        };
+        if saved.len() != SKILL_FILES.len()
+            || !SKILL_FILES.iter().all(|(name, _)| {
+                saved.get(*name).is_some_and(|sum| {
+                    sum.len() == 16 && sum.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            })
+        {
+            return retained(manifest);
+        }
+        saved
+    } else {
+        BTreeMap::new()
+    };
+
+    // Plan both files first so a foreign skill never receives a missing sibling.
+    let mut changes = Vec::new();
+    for (name, expected) in SKILL_FILES {
+        let path = dir.join(name);
+        let change = if path.is_symlink() || (path.exists() && !path.is_file()) {
+            ChangeKind::RetainedModified
+        } else {
+            match fs::read(&path) {
+                Ok(bytes)
+                    if bytes != expected
+                        && checksums.get(name) != Some(&skill_checksum(&bytes)) =>
+                {
+                    ChangeKind::RetainedModified
+                }
+                Ok(_) if action == SkillAction::Remove => ChangeKind::Removed,
+                Ok(bytes) if bytes == expected => ChangeKind::Unchanged,
+                Ok(_) => ChangeKind::Updated,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if action == SkillAction::Install {
+                        ChangeKind::Created
+                    } else {
+                        ChangeKind::Missing
+                    }
+                }
+                Err(error) => return Err(format!("read {}: {error}", path.display())),
+            }
+        };
+        if change == ChangeKind::RetainedModified {
+            if !tracked {
+                return retained(path);
+            }
+        } else {
+            checksums.insert(name.to_owned(), skill_checksum(expected));
+        }
+        changes.push(FileChange {
+            path,
+            action: change,
         });
     }
     if !dry_run {
-        fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))?;
+        for (change, (_, expected)) in changes.iter().zip(SKILL_FILES) {
+            match change.action {
+                ChangeKind::Created | ChangeKind::Updated => {
+                    atomic_write(&change.path, expected, 0o644)?
+                }
+                ChangeKind::Removed => fs::remove_file(&change.path)
+                    .map_err(|error| format!("remove {}: {error}", change.path.display()))?,
+                _ => {}
+            }
+        }
     }
-    Ok(FileChange {
-        path: path.to_owned(),
-        action: ChangeKind::Removed,
-    })
-}
-
-fn inspect_file(path: &Path, expected: &[u8]) -> Result<(), String> {
-    let current = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    if current != expected {
-        return Err(format!("{} is stale or locally modified", path.display()));
+    if action == SkillAction::Install {
+        let mut bytes = serde_json::to_vec_pretty(&checksums).map_err(|error| error.to_string())?;
+        bytes.push(b'\n');
+        changes.push(install_file(&manifest, &bytes, 0o644, dry_run, tracked)?);
+    } else {
+        if tracked {
+            if !dry_run {
+                fs::remove_file(&manifest)
+                    .map_err(|error| format!("remove {}: {error}", manifest.display()))?;
+            }
+            changes.push(FileChange {
+                path: manifest,
+                action: ChangeKind::Removed,
+            });
+        }
+        if !dry_run {
+            remove_if_empty(&dir.join("agents"))?;
+            remove_if_empty(dir)?;
+        }
     }
-    Ok(())
+    Ok(changes)
 }
 
 fn pretty_json(value: &Value) -> Result<Vec<u8>, String> {
