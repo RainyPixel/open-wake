@@ -54,11 +54,15 @@ class Provider(BaseHTTPRequestHandler):
 
 
 class Client:
-    def __init__(self, socket, name):
+    def __init__(self, socket, name, *, experimental=False):
         self.socket = socket
         self.seq = 0
         self.events = []
-        self.call("initialize", clientInfo={"name": name, "version": "0.1"})
+        self.call(
+            "initialize",
+            clientInfo={"name": name, "version": "0.1"},
+            capabilities={"experimentalApi": experimental},
+        )
         socket.send(json.dumps({"method": "initialized"}))
 
     def receive(self):
@@ -116,7 +120,7 @@ wire_api = "responses"
             if proc.poll() is not None or time.monotonic() >= until:
                 raise RuntimeError("App Server failed to start")
             time.sleep(0.05)
-        yield str(sock)
+        yield str(sock), proc.pid
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -181,7 +185,7 @@ def outputs(items, kind):
 
 def exercise(root, server, mode):
     with (
-        app_server(root, server.server_port, mode) as sock,
+        app_server(root, server.server_port, mode) as (sock, _),
         unix_connect(sock) as first,
         unix_connect(sock) as second,
     ):
@@ -234,7 +238,10 @@ def exercise(root, server, mode):
         print("Idle delivery started a turn. Busy delivery stayed in the active turn.")
         print("Replaying the same output started another turn.")
 
-    with app_server(root, server.server_port, mode) as sock, unix_connect(sock) as conn:
+    with (
+        app_server(root, server.server_port, mode) as (sock, _),
+        unix_connect(sock) as conn,
+    ):
         sender = Client(conn, "recovery")
         try:
             deliver(sender, thread, "job-c exit 0")

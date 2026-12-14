@@ -67,20 +67,22 @@ class CliFixture(Provider):
             return
         self.server.requests.append(data["input"])
         index = len(self.server.requests)
-        if index <= 2:
-            args = json.dumps({"cmd": command("detached" if index == 1 else "held")})
+        action = self.action(index)
+        if action:
+            name, params = action
+            args = json.dumps(params)
             if "exec" in tools:
                 item = {
                     "type": "custom_tool_call",
                     "name": "exec",
                     "id": f"ctc_{index}",
                     "call_id": f"call_{index}",
-                    "input": f"text(await tools.exec_command({args}))",
+                    "input": f"text(await tools.{name}({args}))",
                 }
             else:
                 item = {
                     "type": "function_call",
-                    "name": "exec_command",
+                    "name": name,
                     "id": f"fc_{index}",
                     "call_id": f"call_{index}",
                     "arguments": args,
@@ -89,6 +91,13 @@ class CliFixture(Provider):
         else:
             item = self.message(index, f"FIXTURE_{index}_DONE")
         self.respond(index, item)
+
+    def action(self, index):
+        if index <= 2:
+            return "exec_command", {
+                "cmd": command("detached" if index == 1 else "held")
+            }
+        return None
 
     @staticmethod
     def message(index, text):

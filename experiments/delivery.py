@@ -153,7 +153,7 @@ if __name__ == "__main__":
             server.release = threading.Event()
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                with app_server(Path(tmp), server.server_port, mode) as sock:
+                with app_server(Path(tmp), server.server_port, mode) as (sock, _):
                     exercise(sock, server, mode)
             finally:
                 server.shutdown()
