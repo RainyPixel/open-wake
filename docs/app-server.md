@@ -119,20 +119,23 @@ mode is currently shipped.
 
 ## Wait visibility
 
-The same probe gives the tool and a host-side `status` process identical
+The probe gives the tool and a host-side `status` process identical
 values for `USER` and `XDG_RUNTIME_DIR`. The runtime directory is writable
-only on the host. With both Code Mode settings, `arm` succeeded in the
-sandbox and wrote to the private test fallback under `/tmp`. The host
-selected the runtime directory and reported no condition for that thread.
-Setting `OPEN_WAKE_STATE_DIR` to the same writable test directory on both
-sides made a second registration visible. This check reads metadata only.
+only on the host. On Open Wake 0.4.2, `arm` silently fell back to `/tmp`.
+A live `workspace-write` thread confirmed the failure with the installed
+trusted hook. The tool recorded an armed condition, Stop ran and the host
+saw no registration. The fixture cancelled only its own test wait.
 
-In a separate fresh profile, after `setup --scope user`, Codex reported
-`enabled: true` and `trustStatus: untrusted` through `hooks/list`. No trust
-decision was made. An automatic Stop test still needs a reviewed hook and
-a compatible execution environment. A hook can run predicates with its own
-permissions. Do not have a more privileged hook execute commands supplied
-through sandbox-writable state.
+In this checkout the same registration fails immediately with a native
+waiting hint. The [Linux probe](../experiments/lifetime.py) verifies both
+Code Mode settings, an untouched fallback directory, a JSON null result
+from host status and a successful second registration with a shared test
+directory. This last check reads metadata only. Never let a more privileged
+hook execute predicates from sandbox-writable state.
+
+A fresh profile after `setup --scope user` returned `enabled: true` and
+`trustStatus: untrusted` through `hooks/list`. The live tests below used a
+separate profile with a previously reviewed hook. No test granted trust.
 
 ## Interruptions and missing responses
 
@@ -165,6 +168,44 @@ the expected response. This verifies model receipt in an idle thread.
 The harness launched the job, so autonomous tool selection, latency and
 cost savings remain unmeasured.
 
+## Live Stop and native waits
+
+The [opt-in Stop probe](../experiments/stop.py) uses a real local daemon,
+a previously trusted **installed Open Wake 0.4.2** and `gpt-6.3-astra`
+with Codex CLI 0.177.4 on Linux. Each trial starts a fresh read-only
+thread. The harness registers the predicate on the host for that thread.
+It generates a random marker only after the wait starts. The model first
+replies `PENDING`, then returns the exact marker after one `hookPrompt`
+in the same turn. The next Stop completes without another continuation.
+A separate interruption test stopped the turn during predicate checks.
+The harness verified stale ownership and explicitly started a follow-up
+turn. Its Stop recovered the original registration and delivered once.
+
+For comparison, two other threads each ran one read-only waiting command
+with Code Mode requested off and on. A local provider separately verified
+that the per-thread setting changes the offered tools. All paths checked
+the same type of external file at 500 ms intervals. Publication was timed
+from command or hook start. Latency ends at `turn/completed`.
+
+| Wait | Path | Usage updates | Total tokens | Cached input | Output | Latency after publication |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 s | Native | 2 | 35,864 | 17,836 | 67 | 2.598 s |
+| 2 s | Code Mode | 2 | 35,894 | 17,838 | 80 | 2.195 s |
+| 2 s | Host arm + Stop | 2 | 35,824 | 17,834 | 23 | 3.103 s |
+| 35 s | Native | 3 | 54,017 | 35,787 | 114 | 2.170 s |
+| 35 s | Code Mode | 3 | 54,009 | 35,781 | 114 | 1.736 s |
+| 35 s | Host arm + Stop | 2 | 35,836 | 17,838 | 25 | 2.294 s |
+
+Each row is one observation. Totals come from `thread/tokenUsage/updated`
+and include the full thread context. These events do not directly count
+provider requests. At 35 seconds, 17,949 of the 18,181 token difference
+between native and Stop came from cached input. The two Stop trials used
+5 and 65 local checks. The host registered waits outside model usage.
+The prompts prescribed the actions, so this does not establish a general
+cost reduction or autonomous tool selection. Live results do not qualify
+the new binary or embedded skill. Test those separately with a reviewed
+installation before release.
+
 ## Reproduce
 
 Run from the checkout with Rust, Codex CLI, Python 3.11+ and `uv`. The
@@ -182,12 +223,18 @@ uv run experiments/cli_session.py
 uv run experiments/lifetime.py
 ```
 
-The following separate check **uses real account quota**. It requires a
-running local shared server, explicitly creates an ephemeral thread and
-never takes a destination thread ID from the caller.
+The following commands **use real account quota**. Each creates its own
+ephemeral threads on a running local shared server. None accepts an existing
+thread ID. The Stop tests require exactly one enabled, trusted user Stop
+hook matching the executable on `PATH`. They create normal short-lived
+condition records under the selected runtime directory. The comparison
+runs six trials. The recovery case interrupts only its own test turn.
 
 ```console
 uv run experiments/live.py --live
+uv run experiments/stop.py --live
+uv run experiments/stop.py --live --compare
+uv run experiments/stop.py --live --recover
 ```
 
 ## Criteria for reconsidering option B

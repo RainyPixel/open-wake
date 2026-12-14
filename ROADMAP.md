@@ -16,75 +16,51 @@ hosts where the supervisor survives tool exit. Use `arm` for work with an
 independent owner. The [Linux process tests](docs/app-server.md#process-lifetime)
 distinguish a live native command session from a completed launcher.
 
-Before testing automatic wake, verify that tool and hook have compatible
-permissions and see [the same registration](docs/app-server.md#wait-visibility).
-A successful `arm` can be invisible to the hook. Do not search additional
-directories for commands or broaden the hook's permissions. Test an actual
-reviewed Stop hook with an externally owned job first. If local work also
-needs automatic wake, test a foreground supervisor in a native session,
-interrupted waits, long jobs and explicit terminal cleanup. Prefer native
-waiting if the added mechanism does not improve measured outcomes. Do not
-infer process lifetime from a PID, change sandbox permissions or start
-another copy on an unknown result.
+The [live Stop comparison](docs/app-server.md#live-stop-and-native-waits)
+confirmed delivery with host registration and recovery on the next turn
+after an interruption. At 35 seconds most of the token difference came
+from cached input. Keep native waits for local work. Revisit a foreground
+supervisor only if realistic workloads demonstrate a material benefit.
+Do not infer completion from a PID, relax permissions or launch a second
+copy on an unknown result.
 
 ## Committed work
 
-These priorities apply to either delivery path. See the [README](README.md)
-for current commands and the [protocol](docs/protocol.md) for current behavior.
+### Implemented in this branch
 
-### 1. Verify the wait and simplify the core
+- Read job snapshots directly. Separate wait status from exit codes, signals
+  and lost supervision. Keep evidence through interrupted delivery.
+- Use predicate exits 0 for ready, 1 for pending and 2+ for failure. Enforce
+  the deadline and three consecutive check timeouts. Check cancellation
+  during long polls and active checks. Bound the complete wake to 4 KiB.
+- Require current formats. Return JSON null for an empty status. Reject an
+  inaccessible configured runtime directory instead of registering elsewhere.
+- Recover jobs through `jobs` and `attach`. Provide explicit age-based `gc`
+  with preview and exclusion of active waits and uncertain results.
+- Keep doctor offline and focused on the installation and current wait.
+  Preserve local skill edits. Use one installer for new installs and upgrades.
+- Add CI coverage for Codex with a local provider, release archive smoke
+  tests on four native runners and signed provenance verification. The
+  release workflow still needs a real run.
 
-- Keep fast Rust integration tests. Exercise real Codex with controlled model
-  responses in CI. Periodically and before releases, use a real model to check
-  tool selection, continuation and recovery without prompting it to use Open Wake.
-- Compare native CLI waiting, Code Mode and Open Wake over short and long
-  tasks. Measure model requests, actual token usage, wake latency and correct
-  outcomes. Verify no model polling while waiting and no duplicate job launches.
-  Publish results with the tested versions. Use them to guide the skill.
-- Replace the internal `job-ready` command with direct job snapshots. Report
-  the actual exit code or signal separately from wait status. Wake promptly
-  with an unknown outcome if supervision or job state is lost.
-- For read-only, idempotent predicates, use exit 0 for ready, 1 for pending
-  and 2 or higher for failure. Fail on signals and launch errors. Stop after
-  three consecutive check timeouts. Reset the count on a normal check.
-  Enforce the overall deadline throughout.
-- Make cancellation responsive even during long poll intervals. Cancel silently.
-  Report a timeout at the deadline unless a job outcome is already available.
-  Neither operation terminates the command.
-- Keep one active wait per session. Preserve ownership checks, recovery of
-  pending results and predicate cleanup. Test killed supervisors, corrupted
-  state, disappearing working directories and interrupted delivery.
-- Keep the skill short and bound the whole continuation. Omit command lines and
-  repeated paths. Keep logs on disk. Use checkpoints only for requested
-  progress reports. Keep troubleshooting in `doctor` and the docs. Test that
-  agents stop polling after registration without blocking diagnostic commands.
-- Make JSON output consistent, including an empty `status`. Remove legacy
-  condition and lease readers, migrations, transitional cancellation states
-  and aliases. Reject unknown formats explicitly and preserve existing logs.
+### Before release
 
-### 2. Recover jobs and manage history
+1. Exercise the candidate as an explicitly reviewed hook in a disposable
+   profile. Test external work with compatible permissions, the sandbox
+   rejection path, cancellation and interrupted delivery. Confirm the
+   job and hook use the [same state](docs/app-server.md#wait-visibility).
+2. Repeat the [live tests](docs/app-server.md#reproduce) on the last verified
+   and latest Codex releases. Include unprompted tool selection on realistic
+   jobs, a longer workload and provider request counts where observable.
+   Check for duplicate launches and model polling. Keep diagnostic commands
+   available. Record usage, latency, success and failures separately.
+3. Run CI and the native package matrix. Verify a signed release, upgrades
+   and uninstall on Linux and macOS, x86-64 and ARM64. Follow the
+   [release procedure](docs/releasing.md). Unsigned v0.4.2 archives cannot
+   exercise the positive installer path.
 
-- Add `jobs` with an active filter and `attach JOB_ID` to resume observation
-  after cancellation, timeout or restart. Return known results immediately.
-  Treat an existing wait for the same job as a no-op. Never relaunch a job on
-  attach or replace a different active wait.
-- Add explicit age-based `gc` with a dry run showing counts and bytes. Remove
-  whole records only for confirmed completed jobs. Exclude active waits,
-  uncertain outcomes and concurrent attachments.
-- Keep `doctor` offline and focused on installation, current state and the
-  attached job. Move the full history scan to `jobs`. Preserve user and project
-  setup, explicit trust and safe uninstall. Protect locally edited skills.
-
-### 3. Simplify distribution and qualify releases
-
-- Use one versioned installer for installation and upgrades. Retire the separate
-  self-updater and cached release notices. Verify checksums, signed provenance
-  and binary version before replacement. Test interrupted and offline upgrades.
-- Install and run the packaged archives on Linux and macOS, both x86-64 and
-  ARM64. Verify published assets and uninstall in isolation.
-- Qualify the CLI against the last verified and latest Codex versions. Document
-  the measured benefits, supported environments and delivery limits. Distinguish
-  local writes, host acceptance and observed continuation.
+See the [README](README.md) for current commands and the
+[protocol](docs/protocol.md) for ownership and failure handling.
 
 ## Deferred until there is evidence of demand
 
