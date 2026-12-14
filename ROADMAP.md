@@ -9,12 +9,23 @@ An interrupted turn can also lose an acknowledged queue item. Keep the
 synchronous `Stop` hook as the single supported path. Avoid blind retries of
 App Server messages, a permanent bridge and a second production adapter.
 
-The next decision concerns **where a job can safely outlive its launcher**.
-Verify the execution environment before recommending detached `run`. In
-restricted environments prefer native waiting or `arm` against existing
-durable external work. Never start a second copy to recover an unknown
-outcome. Revisit option B when a supported execution context can both retain
-the job and reach its original server without changing the user's permissions.
+## Execution decision — preserve the owner of the command
+
+Use native execution for sandboxed local work. Reserve detached `run` for
+hosts where the supervisor survives tool exit. Use `arm` for work with an
+independent owner. The [Linux process tests](docs/app-server.md#process-lifetime)
+distinguish a live native command session from a completed launcher.
+
+Before testing automatic wake, verify that tool and hook have compatible
+permissions and see [the same registration](docs/app-server.md#wait-visibility).
+A successful `arm` can be invisible to the hook. Do not search additional
+directories for commands or broaden the hook's permissions. Test an actual
+reviewed Stop hook with an externally owned job first. If local work also
+needs automatic wake, test a foreground supervisor in a native session,
+interrupted waits, long jobs and explicit terminal cleanup. Prefer native
+waiting if the added mechanism does not improve measured outcomes. Do not
+infer process lifetime from a PID, change sandbox permissions or start
+another copy on an unknown result.
 
 ## Committed work
 
@@ -43,7 +54,7 @@ for current commands and the [protocol](docs/protocol.md) for current behavior.
 - Keep one active wait per session. Preserve ownership checks, recovery of
   pending results and predicate cleanup. Test killed supervisors, corrupted
   state, disappearing working directories and interrupted delivery.
-- Shorten the skill and bound the whole continuation. Omit command lines and
+- Keep the skill short and bound the whole continuation. Omit command lines and
   repeated paths. Keep logs on disk. Use checkpoints only for requested
   progress reports. Keep troubleshooting in `doctor` and the docs. Test that
   agents stop polling after registration without blocking diagnostic commands.

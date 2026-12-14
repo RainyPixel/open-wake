@@ -181,14 +181,25 @@ is an implementation detail.
 
 ## Run a local job
 
-Use `run` for a small local Unix build, test, or script only where child
-processes can outlive the launching tool. In a [Linux workspace-write
-test](docs/app-server.md#interactive-cli), the launcher reported success
-but the detached command did not record its result. Prefer native waiting
-there, or use `arm` for work already managed by another system. If a
-supervisor goes stale, verify the job before attempting another launch.
+Choose the execution path **before** starting the command. Both `arm` and
+`run` need a reviewed Stop hook with compatible permissions and access to
+the [same condition state](docs/app-server.md#wait-visibility).
 
-For example, on a host that supports detached work:
+| Environment | Recommended action |
+| --- | --- |
+| Local work in Linux `workspace-write`, or uncertain process lifetime | Use native Codex execution. If the tool yields a session ID, retain it and collect the result with a long wait. |
+| A job already owned by CI, a service or another durable system | Use [`arm`](#observe-externally-supervised-work) against that job's terminal state. |
+| A Unix host where detached processes survive tool exit | Use `run` for a small local command when a hook continuation is useful. |
+
+In the [Linux lifetime experiment](docs/app-server.md#process-lifetime),
+returning from the launching shell terminated the detached supervisor and
+its child despite a successful startup report. A native session survived
+the end of the turn, but explicit terminal cleanup stopped it. A native
+session ID alone does not schedule a wake. If the outcome is uncertain,
+check the job owner before starting another copy.
+
+On a host that supports detached work, launch the command and arm the wait
+together.
 
 ```console
 open-wake run \
@@ -265,7 +276,16 @@ One condition can be active per Codex session. Ephemeral condition state uses
 `$XDG_RUNTIME_DIR/open-wake` when that location is writable. In a restricted
 agent sandbox it falls back to `/tmp/open-wake-$USER`. Override it with
 `OPEN_WAKE_STATE_DIR` or `--state-dir`; explicit overrides are strict and never
-fall back silently. State transitions use a per-session process lock, a
+fall back silently.
+
+The tool and hook select their directories independently. If only the host
+can write to the runtime directory, a successful registration can be
+invisible to the hook. Compare the `condition_state` directory in
+`open-wake doctor` in both environments. A tool-only override cannot change
+the installed hook. Use native waiting if permissions differ. Never let a
+more privileged hook run predicates from sandbox-writable state.
+
+State transitions use a per-session process lock, a
 condition generation ID, and a hook-owner lease with a heartbeat. Only one
 fresh hook lease may drive a generation; if Codex interrupts that hook, the
 next Stop invocation can recover the same `waiting` condition after its lease
